@@ -102,6 +102,10 @@ public final class ElementCallScreenContext {
     public static func harness(state: ElementCallScreenViewState,
                                style: ElementCallStyle = .stock,
                                onHostAction: ((ElementCallScreenViewAction) -> Void)? = nil) -> ElementCallScreenContext {
+        var state = state
+        // The device's own list, as the live screen has it: a harness is a phone in someone's hand,
+        // where a preview pins its list for a stable image (043 R15).
+        state.videoCodecs = MatrixRTCClient.supportedVideoCodecs()
         let context = ElementCallScreenContext(viewState: state, style: style)
         context.isHarness = true
         // Weakly, or the context owns a closure that owns the context.
@@ -124,6 +128,7 @@ public final class ElementCallScreenContext {
                 context.viewState.isFrontCamera.toggle()
             case .toggleScreenShare:
                 context.viewState.isScreenSharing.toggle()
+                context.viewState.presentedSheet = nil
             case .toggleLoudspeaker:
                 let state = context.viewState
                 context.viewState.audioOutput = state.isLoudspeaker ? state.audioOutputs.first { $0.kind != .speaker } ?? .receiver : .speaker
@@ -135,7 +140,34 @@ public final class ElementCallScreenContext {
                 // Queued after every remote hand, as the harness numbers hands (009 C7).
                 let position = isRaised ? 1 + context.viewState.tiles.count { !$0.isLocal && $0.hasHandRaised } : nil
                 context.viewState.tiles = ElementCallScreenViewState.showingHands(context.viewState.tiles.map { $0.withHandPosition(position) })
+            case let .present(sheet):
+                guard sheet != .developerOptions || context.viewState.isDeveloperModeEnabled else { return }
+                context.viewState.presentedSheet = sheet
+            case .dismissSheet:
+                context.viewState.presentedSheet = nil
+            case .sendReaction:
+                // Ours comes back from the room as everyone's does, and a fixture has no room. The
+                // `reactions` fixture runs the real path, over a scripted call that echoes it.
+                context.viewState.presentedSheet = nil
+            case let .setShowsReactions(isOn):
+                context.viewState.showsReactions = isOn
+            case let .setPlaysReactionSounds(isOn):
+                guard context.viewState.showsReactions else { return }
+                context.viewState.playsReactionSounds = isOn
+            case let .setMembershipFormat(format):
+                context.viewState.membershipFormat = format
+            case let .setVideoCodec(codec):
+                context.viewState.videoCodec = codec
+            case let .setAllowsLiveKitGetToken(allows):
+                context.viewState.allowsLiveKitGetToken = allows
+            case let .setSoundEffectsVolume(volume):
+                context.viewState.soundEffectsVolume = volume
+            case .playSoundEffectsVolumeSample, .openSettings, .join:
+                // A fixture screen has no permissions of its own, and no lobby to join from: the
+                // lobby's fixtures run the real controller.
+                break
             case .minimize, .hangUp, .dismiss:
+                context.viewState.presentedSheet = nil
                 onHostAction?(action)
             }
         }
@@ -181,6 +213,17 @@ public final class ElementCallScreenViewModel {
     }
     
     /// Placed behind the spotlight tile so the system can start Picture in Picture from it.
+    /// Our camera's frames, in the lobby before there is a session and in the call after: one camera
+    /// for the attempt, so the same frames (045 R49).
+    public var ownVideo: LocalVideoFanOut? {
+        controller.localCamera?.video
+    }
+    
+    /// The screen's orientation, for the frames the camera tags, in the lobby as in the call.
+    public func updateInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
+        controller.updateInterfaceOrientation(orientation)
+    }
+    
     public var pictureInPictureSourceView: UIView {
         controller.pictureInPictureSourceView
     }
@@ -195,7 +238,6 @@ public final class ElementCallScreenViewModel {
     /// call is not in listen mode, which is what makes a hero appearing or the call shrinking clear
     /// it (R3, R9).
     private var lastSpeakerID: MatrixRTCTileID?
-    
     public init(controller: ElementCallController) {
         self.controller = controller
         let room = controller.room
@@ -213,6 +255,18 @@ public final class ElementCallScreenViewModel {
         context.viewState.isDeveloperModeEnabled = controller.options.isDeveloperModeEnabled
         context.viewState.isScreenSharingEnabled = controller.options.isScreenSharingEnabled
         context.viewState.canSwitchCamera = MatrixRTCMediaSession.canSwitchCamera
+        // The device's encoders, which do not change under a running app (043 R15).
+        context.viewState.videoCodecs = MatrixRTCClient.supportedVideoCodecs()
+        // What the first frame is, for the same reason: a screen presented on a lobby drew the call's
+        // joining state and its hang-up for the frames before refresh() ran (045 R59).
+        context.viewState.connection = controller.connection
+        context.viewState.isOpenedOnLobby = controller.isOpenedOnLobby
+        context.viewState.lobby = lobbyViewState()
+        context.viewState.isMicrophoneMuted = controller.isMicrophoneMuted
+        context.viewState.isCameraEnabled = controller.isCameraEnabled
+        if controller.call == nil {
+            context.viewState.tiles = provisionalOwnTile().map { [$0] } ?? []
+        }
         
         if let room {
             room.displayNamePublisher
@@ -241,6 +295,8 @@ public final class ElementCallScreenViewModel {
         switch viewAction {
         // Through the controller rather than the call, which does not exist yet while we are joining
         // -- and the controls are already on screen and tappable by then.
+        case .join:
+            controller.join()
         case .toggleMicrophone:
             controller.setMicrophoneMuted(!controller.isMicrophoneMuted)
         case .toggleCamera:
@@ -249,6 +305,9 @@ public final class ElementCallScreenViewModel {
             controller.switchCamera()
         case .toggleScreenShare:
             controller.setScreenShareEnabled(!(controller.call?.isScreenSharing ?? false))
+            // Only the More sheet offers it outside the bar, and a share is something to watch
+            // start rather than a setting to come back to.
+            context.viewState.presentedSheet = nil
         case .toggleLoudspeaker:
             controller.setLoudspeaker(!controller.isLoudspeaker)
         case let .selectAudioOutput(output):
@@ -257,12 +316,40 @@ public final class ElementCallScreenViewModel {
             controller.setHandRaised(!controller.isHandRaised)
         case .toggleTileStats:
             controller.toggleTileStats()
+        case let .present(sheet):
+            // Not only a hidden menu item: nothing reaches Developer options without developer
+            // mode (043 R4), as nothing reaches tile stats.
+            guard sheet != .developerOptions || context.viewState.isDeveloperModeEnabled else { return }
+            context.viewState.presentedSheet = sheet
+        case .dismissSheet:
+            context.viewState.presentedSheet = nil
+        case let .sendReaction(kind):
+            controller.sendReaction(kind)
+            // Sending dismisses the picker (009 R19), whatever then happens to the send: a refused
+            // or failed one shows nothing (R23), so there is nothing to keep it open for.
+            context.viewState.presentedSheet = nil
+        case let .setShowsReactions(isOn):
+            controller.setShowsReactions(isOn)
+        case let .setPlaysReactionSounds(isOn):
+            controller.setPlaysReactionSounds(isOn)
+        case let .setMembershipFormat(format):
+            controller.setMembershipFormat(format)
+        case let .setVideoCodec(codec):
+            controller.setVideoCodec(codec)
+        case let .setAllowsLiveKitGetToken(allows):
+            controller.setAllowsLiveKitGetToken(allows)
+        case let .setSoundEffectsVolume(volume):
+            controller.setSoundEffectsVolume(volume)
+        case .playSoundEffectsVolumeSample:
+            controller.playSoundEffectsVolumeSample()
         case .minimize:
             controller.requestMinimize()
         case .hangUp:
             controller.hangUp()
         case .dismiss:
             controller.reset()
+        case .openSettings:
+            controller.openSettings()
         }
     }
     
@@ -285,10 +372,46 @@ public final class ElementCallScreenViewModel {
         }
     }
     
+    /// Each bubble's sender name, resolved the first time it is seen and kept, so it never changes
+    /// in flight (037 R7a).
+    private var reactionNames: [UInt64: String] = [:]
+    
+    /// Named as the sender's tile is: "You" for this device's membership, otherwise their display
+    /// name, or their Matrix ID without one. Another device of ours is another tile, named for us
+    /// rather than "You" (037 R7).
+    private func reactionBubbles(_ reactions: [MatrixRTCReaction], in call: MatrixRTCMediaSession) -> [ElementCallReactionBubble] {
+        let showing = Set(reactions.map(\.id))
+        reactionNames = reactionNames.filter { showing.contains($0.key) }
+        return reactions.map { reaction in
+            let name = reactionNames[reaction.id] ?? {
+                let name = if reaction.memberID == call.localMemberID {
+                    L10n.you
+                } else {
+                    reactionSenderName(memberID: reaction.memberID, in: call)
+                }
+                reactionNames[reaction.id] = name
+                return name
+            }()
+            return ElementCallReactionBubble(id: reaction.id, emoji: reaction.emoji, senderName: name, spread: reaction.spread)
+        }
+    }
+    
+    private func reactionSenderName(memberID: String, in call: MatrixRTCMediaSession) -> String {
+        let userID = call.tiles.order.first { $0.id.memberID == memberID }?.userID
+            ?? controller.rtcCall?.members.first { $0.memberID == memberID }?.userID
+        guard let userID else { return memberID }
+        return profiles[userID]?.displayName ?? userID
+    }
+    
     private func refresh() {
+        // A closed lobby stays as it was while the host takes the screen down: redrawn as an ended
+        // call, it flashed "Call ended" and a spinner over a call that never existed (045 R20).
+        if case .ended = controller.connection, context.viewState.lobby != nil {
+            return
+        }
         var state = context.viewState
         state.connection = controller.connection
-        state.isAudioCall = controller.callData?.isAudioCall ?? false
+        state.isAudioCall = (controller.settledIntent ?? controller.callData?.intent) == .audio
         state.callee = if case .calling(let callee, _) = controller.connection {
             profiles[callee] ?? ElementCallMemberProfile(userID: callee, displayName: nil, avatarURL: nil)
         } else {
@@ -299,6 +422,22 @@ public final class ElementCallScreenViewModel {
         state.audioOutput = controller.audioOutput
         state.isTileStatsVisible = controller.isTileStatsVisible
         state.isMaximized = controller.isMaximized
+        state.showsReactions = controller.showsReactions
+        state.playsReactionSounds = controller.playsReactionSounds
+        state.membershipFormat = controller.membershipFormat
+        state.videoCodec = controller.videoCodec
+        state.allowsLiveKitGetToken = controller.allowsLiveKitGetToken
+        state.soundEffectsVolume = controller.soundEffectsVolume
+        // Nowhere to draw it once the call is out of the way, and nothing to come back to after the
+        // call (037 R12a).
+        switch controller.connection {
+        case .ended, .failed:
+            state.presentedSheet = nil
+        default:
+            if !state.isMaximized {
+                state.presentedSheet = nil
+            }
+        }
         state.memberCount = controller.rtcCall?.memberCount ?? 0
         // Above the guard below: these two are the only controls that mean anything before there is
         // a call, and without them a mute tapped while joining draws itself back unmuted.
@@ -306,16 +445,22 @@ public final class ElementCallScreenViewModel {
         state.isCameraEnabled = controller.isCameraEnabled
         // The membership comes before media, so the hand is offered from the join on.
         state.isHandRaiseAvailable = controller.rtcCall != nil
-        state.isHandPending = controller.isHandPending
         state.isHandRaised = controller.isHandRaised
+        state.isSignallingReachable = controller.signalling.isReachable
+        state.isOwnMediaReconnecting = (controller.call?.interruptions.ownMedia ?? .connected) != .connected
+        // Above the guard as well: the server entry is the one that exists before media does.
+        state.interruptions = controller.interruptions
+        state.isOpenedOnLobby = controller.isOpenedOnLobby
+        state.lobby = lobbyViewState()
         
-        if let message = controller.errorMessage {
-            context.alertInfo = ElementCallAlert(title: context.style.strings.error, message: message)
-            controller.errorMessage = nil
-        }
+        presentPendingNotices()
         
         guard let call = controller.call else {
-            state.tiles = []
+            // From the lobby on there is always our own tile, so the joining spinner is never drawn
+            // and the preview is the tile it becomes (045 C5, R49). A call opened without a lobby
+            // keeps its spinner until media is up, as before.
+            state.tiles = provisionalOwnTile().map { [$0] } ?? []
+            state.reactions = []
             state.spotlightID = nil
             // So the next call on a reused view model starts its speaker afresh.
             state.smallCallSpeakerID = nil
@@ -340,22 +485,30 @@ public final class ElementCallScreenViewModel {
         call.setRankingThreshold(ElementCallSmallCallLayout.rankingThreshold)
         state.isFrontCamera = call.isFrontCamera
         state.isScreenSharing = call.isScreenSharing
-        state.isMediaDegraded = controller.rtcCall?.status.isDegraded ?? false
         
+        // Our mute and camera through the controller, which reads the user's choice while the
+        // session is still being told it: the session reads the camera off until then, and our tile
+        // would drop its picture for that moment (045 C28).
         state.tiles = Self.tiles(roster: call.tiles,
                                  own: call.ownTile,
                                  profiles: profiles,
-                                 youLabel: context.style.strings.you,
-                                 isLocalMicrophoneMuted: call.isMicrophoneMuted,
-                                 localHasVideo: call.isCameraEnabled,
+                                 youLabel: L10n.you,
+                                 isLocalMicrophoneMuted: controller.isMicrophoneMuted,
+                                 localHasVideo: controller.isCameraEnabled,
+                                 missingKeys: call.membersMissingKeys,
                                  // The flag is read before any stats, so that with the overlay down
                                  // none of them enters this method's observation access list.
                                  // `receiveStats` is rewritten every second whether anyone is looking
                                  // or not, so tracking it cost a full screen rebuild per second.
                                  stats: controller.isTileStatsVisible ? { Self.stats(for: $0, in: call) } : { _ in nil })
+        // Until the core reports our tile, a call opened on the lobby keeps the one it had there.
+        if call.ownTile == nil, let provisional = provisionalOwnTile() {
+            state.tiles.insert(provisional, at: 0)
+        }
         // Here rather than in the tile, which cannot tell a one-to-one call's floating tile from a
         // small call's, and which would miss the full-screen badge drawn by the screen (009 R33).
         state.tiles = ElementCallScreenViewState.showingHands(state.tiles)
+        state.reactions = reactionBubbles(call.reactions, in: call)
         
         let spotlight = ElementCallSpotlight.choose(tiles: state.tiles,
                                                     shownHeroID: context.shownHeroID,
@@ -380,6 +533,86 @@ public final class ElementCallScreenViewModel {
         controller.setSpotlightTile(pictureInPicture.id, isExact: pictureInPicture.isExact)
         
         publish(state)
+    }
+    
+    /// What the controller has asked the screen to say once: an error, or why the microphone or the
+    /// camera is refused (042 R11, 045 R27).
+    private func presentPendingNotices() {
+        if let message = controller.errorMessage {
+            context.alertInfo = ElementCallAlert(title: L10n.error, message: message)
+            controller.errorMessage = nil
+        }
+        // The lobby's microphone or Join, tapped with the microphone refused: the lobby's own
+        // description under 042's title, and the app's settings, since iOS never asks again (045 R27).
+        if controller.isMicrophoneRefusalNoticePending {
+            context.alertInfo = ElementCallAlert(title: L10n.permissionMicrophoneTitle,
+                                                 message: L10n.lobbyMicrophoneDescription,
+                                                 action: .openSettings)
+            controller.isMicrophoneRefusalNoticePending = false
+        }
+        if controller.isCameraRefusalNoticePending {
+            context.alertInfo = ElementCallAlert(title: L10n.permissionCameraTitle,
+                                                 message: L10n.permissionCameraDescription,
+                                                 action: .openSettings)
+            controller.isCameraRefusalNoticePending = false
+        }
+    }
+    
+    private func lobbyViewState() -> ElementCallLobbyViewState? {
+        guard controller.connection == .lobby, let phase = controller.lobbyPhase else { return nil }
+        return ElementCallLobbyViewState(phase: phase,
+                                         memberCount: controller.lobbyMemberCount,
+                                         joinLabel: controller.lobbyJoinLabel,
+                                         isCallEndedNoticeShown: controller.isCallEndedNoticeShown,
+                                         isMicrophoneRefused: controller.isMicrophonePermissionRefused,
+                                         isCameraRefused: controller.isCameraPermissionRefused)
+    }
+    
+    /// Our own tile before the core has reported it, for a call opened on the lobby only: built from
+    /// our profile and the lobby's choices (045 C5). Its video is the camera's, whose frames the tile
+    /// draws in every phase; in the lobby only while the camera is running, so a preview stopped in
+    /// the background or by another call shows our avatar rather than its last frame.
+    private func provisionalOwnTile() -> ElementCallTile? {
+        guard controller.isOpenedOnLobby else { return nil }
+        switch controller.connection {
+        case .lobby, .joining, .connectingMedia, .calling, .connected:
+            break
+        case .idle, .ended, .failed:
+            return nil
+        }
+        let userID = controller.ownUserID
+        let profile = profiles[userID]
+        let isCapturing = controller.localCamera?.isCapturing ?? false
+        let hasVideo = controller.isCameraEnabled && (controller.connection != .lobby || isCapturing)
+        return ElementCallTile(id: .ownCamera,
+                               userID: userID,
+                               displayName: L10n.you,
+                               avatarURL: profile?.avatarURL,
+                               isLocal: true,
+                               // A refused microphone cannot be heard either (045 R27).
+                               isMicrophoneMuted: controller.isMicrophoneMuted || controller.isMicrophonePermissionRefused,
+                               hasVideo: hasVideo,
+                               isSpeaking: false,
+                               handPosition: nil,
+                               isHero: false,
+                               stats: nil,
+                               avatarName: profile?.displayName ?? userID)
+    }
+    
+    /// What a tile's media is doing, by its two causes. A lost connection wins: it is why nothing
+    /// decrypts either.
+    static func mediaState(connection: MatrixRTCConnectionState,
+                           unableToDecrypt: MatrixRTCUnableToDecrypt?,
+                           isMissingKeys: Bool = false) -> ElementCallTileMediaState {
+        switch (connection, unableToDecrypt) {
+        case (.connecting, _): .connecting
+        case (.reconnecting, _), (.unreachable, _): .reconnecting
+        case (.connected, nil): .live
+        // Nothing to wait for: the core will never play it.
+        case (.connected, .notEncrypted): .notEncrypted
+        case (.connected, .missingKey): isMissingKeys ? .keysMissing : .undecryptable
+        case (.connected, .badKey): isMissingKeys ? .keyInvalid : .undecryptable
+        }
     }
     
     /// Publishes a projection only when it differs from the one on screen.
@@ -420,6 +653,7 @@ public final class ElementCallScreenViewModel {
                       youLabel: String,
                       isLocalMicrophoneMuted: Bool,
                       localHasVideo: Bool,
+                      missingKeys: Set<String> = [],
                       stats: (MatrixRTCTile) -> String? = { _ in nil }) -> [ElementCallTile] {
         func tile(_ ref: MatrixRTCTileRef) -> ElementCallTile {
             if let detail = roster.detail[ref.id] {
@@ -452,7 +686,12 @@ public final class ElementCallScreenViewModel {
                                    // Ours is never a hero even if something upstream said so: it is
                                    // not in the ranking, so nothing can rank it.
                                    isHero: tile.isLocal ? false : tile.isHero,
-                                   stats: stats(tile))
+                                   stats: stats(tile),
+                                   mediaState: mediaState(connection: tile.connection,
+                                                          unableToDecrypt: tile.unableToDecrypt,
+                                                          isMissingKeys: missingKeys.contains(tile.memberID)),
+                                   // Named "You", drawn with our own initial.
+                                   avatarName: tile.isLocal ? (profile?.displayName ?? tile.userID) : nil)
                 // Our own mute and camera come from the call, not the tile: see `withLocalMedia`.
                 .withLocalMedia(isMicrophoneMuted: isLocalMicrophoneMuted, hasVideo: localHasVideo)
         }
@@ -477,7 +716,8 @@ public final class ElementCallScreenViewModel {
                                  requested: MatrixRTCVideoConstraints?) -> String {
         var lines = [String]()
         if let video {
-            lines.append("\(video.width)x\(video.height) @ \(video.framesPerSecond) fps")
+            lines.append(["\(video.width)x\(video.height) @ \(video.framesPerSecond) fps", codecName(stats?.codec)]
+                .compactMap(\.self).joined(separator: " "))
         } else {
             lines.append("no video")
         }
@@ -499,12 +739,18 @@ public final class ElementCallScreenViewModel {
         // The member's microphone, on their camera tile only: "concealed" is the one number that tells
         // audio that is silent from audio that is fabricated.
         if let audio {
-            var line = "mic pkts \(audio.packetsReceived) lost \(audio.packetsLost)"
+            var line = ["mic", codecName(audio.codec)].compactMap(\.self).joined(separator: " ")
+            line += " pkts \(audio.packetsReceived) lost \(audio.packetsLost)"
             if let concealed = audio.concealedFraction {
                 line += String(format: " concealed %.0f%%", concealed * 100)
             }
             lines.append(line)
         }
         return lines.joined(separator: "\n")
+    }
+    
+    /// `video/VP9` → `VP9`: the overlay's lines are short, and the stream's kind is already on the tile.
+    private static func codecName(_ mimeType: String?) -> String? {
+        mimeType.map { $0.split(separator: "/").last.map(String.init) ?? $0 }
     }
 }

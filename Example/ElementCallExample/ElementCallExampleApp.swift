@@ -25,13 +25,16 @@ import SwiftUI
 /// and saw it already back.
 ///
 /// `-headset` connects pretend AirPods to every fixture, so the audio button is a menu.
+///
+/// `-noDeveloperMode` opens a fixture as a host without developer mode would, so the settings menu
+/// has no Developer options (043 R4).
 @main
 struct ElementCallExampleApp: App {
     /// The package's and the core's log, on stderr, which `devicectl ... launch --console` and
     /// Xcode's console both show. Without a sink the core drops every line, which left a fixture
     /// that made no sound on a phone with nothing to say why.
     init() {
-        MatrixRTCLogging.install { record in
+        MatrixRTCLogging.install(filter: Self.logFilter ?? MatrixRTCLogging.defaultFilter) { record in
             FileHandle.standardError.write(Data("[\(record.target)] \(record.message)\n".utf8))
         }
     }
@@ -41,6 +44,15 @@ struct ElementCallExampleApp: App {
             ElementCallExampleRootView(target: .fromLaunchArguments())
                 .environment(\.elementCallChromeReturnDelay, Self.chromeReturnDelay ?? EnvironmentValues().elementCallChromeReturnDelay)
         }
+    }
+    
+    /// `-logFilter <env-filter>` overrides the Rust log filter for a session, e.g.
+    /// `libwebrtc=debug` to trace the frame cryptor. Omitted, the default filter applies.
+    private static var logFilter: String? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "-logFilter"),
+              let filter = arguments[safe: index + 1] else { return nil }
+        return filter
     }
     
     private static var chromeReturnDelay: Duration? {
@@ -54,7 +66,14 @@ struct ElementCallExampleApp: App {
 struct ElementCallExampleRootView: View {
     let target: ElementCallExampleLaunchTarget
     
+    /// The fixtures, or the lab: a real call over a logged-in account.
+    enum Tab {
+        case fixtures
+        case lab
+    }
+    
     @State private var host = ElementCallExampleHost()
+    @State private var tab = Tab.fixtures
     @State private var video = TestPatternVideo()
     
     var body: some View {
@@ -63,20 +82,32 @@ struct ElementCallExampleRootView: View {
             // losing its scroll position costs nothing, and in exchange the accessibility tree a UI
             // test walks during a call is the one it walked before any of this existed.
             if host.session == nil || host.isMinimized {
-                ElementCallExampleCatalogue(target: target,
-                                            notice: host.notice,
-                                            returningTo: host.lastOpenedRow,
-                                            onPick: { host.open($0) },
-                                            onPickScenario: { host.open($0) })
-                    .transition(.opacity)
-                    // An inset rather than an overlay: it pushes the list down instead of covering
-                    // its first row, which is what a host does and what makes the point of the
-                    // thing — you can see the catalogue behind the call — actually legible.
-                    .safeAreaInset(edge: .top) {
-                        if let session = host.session {
-                            ElementCallMinimizedBar(controller: session.controller) { host.restore() }
-                        }
+                TabView(selection: $tab) {
+                    ElementCallExampleCatalogue(target: target,
+                                                notice: host.notice,
+                                                returningTo: host.lastOpenedRow,
+                                                onPick: { host.open($0) },
+                                                onPickScenario: { host.open($0) })
+                        .tabItem { Label("Fixtures", systemImage: "square.grid.2x2") }
+                        .tag(Tab.fixtures)
+                    ElementCallExampleLabTab(notice: host.notice,
+                                             account: host.labAccount,
+                                             format: host.labFormat,
+                                             onScan: { host.open($0) },
+                                             onRejoin: { host.rejoinLab() },
+                                             onLogOut: { host.logOutLab() })
+                        .tabItem { Label("Lab", systemImage: "flask") }
+                        .tag(Tab.lab)
+                }
+                .transition(.opacity)
+                // An inset rather than an overlay: it pushes the list down instead of covering
+                // its first row, which is what a host does and what makes the point of the
+                // thing — you can see the catalogue behind the call — actually legible.
+                .safeAreaInset(edge: .top) {
+                    if let session = host.session {
+                        ElementCallMinimizedBar(controller: session.controller) { host.restore() }
                     }
+                }
             }
             
             // Unmounted while minimized rather than left to draw `ElementCallView`'s own minimized
@@ -88,11 +119,32 @@ struct ElementCallExampleRootView: View {
                     .transition(.opacity)
             }
         }
+        .overlay {
+            if let progress = host.labProgress {
+                ElementCallExampleLabProgress(message: progress) { host.cancelLab() }
+            }
+        }
+        .alert("The lab call did not open",
+               isPresented: Binding(get: { host.labError != nil }, set: {
+                   if !$0 {
+                       host.labError = nil
+                   }
+               })) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(host.labError ?? "")
+        }
         // The shape of the space, as the stage decides it, so our own pattern turns when the stage does.
         .onGeometryChange(for: Bool.self) { $0.size.width > $0.size.height } action: { video.setLandscape($0) }
         // Presenting the call is the host's to animate, so the harness does what a host would: a
         // cross-fade between the catalogue and the call, both ways.
         .animation(.easeInOut(duration: 0.3), value: host.session == nil || host.isMinimized)
+        // The lab's QR code, scanned with the camera app: `elementcall-lab://join?...`.
+        .onOpenURL { url in
+            guard let join = ElementCallExampleLabJoin(url: url) else { return }
+            tab = .lab
+            host.open(join)
+        }
         .onAppear {
             guard host.session == nil else { return }
             // Opened by a launch argument: straight to the call, with no fade from a catalogue the
@@ -103,6 +155,9 @@ struct ElementCallExampleRootView: View {
                 switch target {
                 case .fixture(let fixture): host.open(fixture)
                 case .scenario(let scenario): host.open(scenario)
+                case .lab(let join):
+                    tab = .lab
+                    host.open(join)
                 case .catalogue, .unknown: break
                 }
             }
@@ -126,6 +181,11 @@ struct ElementCallExampleRootView: View {
             // The shipping view, not the harness one: a connecting state is the one thing a real
             // view model can render without a joined call, so there is no reason to fake it.
             ElementCallScreen(viewModel: viewModel)
+        case .lobby(let viewModel):
+            // The shipping view over the real controller's lobby, whose camera opens no device here:
+            // our tile draws the test pattern, through the lobby and into the call (045 C25).
+            ElementCallScreen(viewModel: viewModel)
+                .environment(\.elementCallPreviewVideo, video.source)
         case .scripted(let viewModel, let playback):
             // The shipping view over a scripted call: tiles marked with video draw the test
             // pattern, because the scripted session has no pictures of its own.

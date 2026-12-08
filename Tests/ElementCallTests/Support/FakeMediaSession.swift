@@ -18,12 +18,19 @@ import Synchronization
 /// engine is running.
 final class FakeMediaSession: MediaSessionProtocol, @unchecked Sendable {
     private let state = Mutex(State())
+    /// What every publish throws, after it is recorded: a microphone that will not publish (044 C6).
+    private let publishError: (any Error)?
+    
+    init(publishError: (any Error)? = nil) {
+        self.publishError = publishError
+    }
     
     private struct State {
         var published: [FfiPublishOptions] = []
         var localMutes: [(kind: FfiStreamKind, muted: Bool)] = []
         var detailWindows: [(offset: UInt32, len: UInt32, also: [FfiTileId])] = []
         var constraints: [(stream: FfiStreamRef, constraints: FfiMediaConstraints)] = []
+        var receivesVideo = true
     }
     
     var published: [FfiPublishOptions] {
@@ -45,6 +52,9 @@ final class FakeMediaSession: MediaSessionProtocol, @unchecked Sendable {
     
     func publish(options: FfiPublishOptions) async throws -> FfiLocalTrack {
         state.withLock { $0.published.append(options) }
+        if let publishError {
+            throw publishError
+        }
         return FfiLocalTrack(noPointer: .init())
     }
     
@@ -81,8 +91,24 @@ final class FakeMediaSession: MediaSessionProtocol, @unchecked Sendable {
         return nil
     }
     
+    /// Parks like `nextEvent()`, for the same reason.
+    func nextInterruptions() async -> FfiInterruptions? {
+        try? await Task.sleep(for: .seconds(3600))
+        return nil
+    }
+    
     func roster() -> FfiTileRoster {
         FfiTileRoster(order: [], detail: [])
+    }
+    
+    func interruptions() -> FfiInterruptions {
+        FfiInterruptions(signalling: .reachable,
+                         ownMembershipLapsed: false,
+                         ownMedia: .connected,
+                         membersReconnecting: [],
+                         membersUnreachable: [],
+                         unableToDecrypt: [],
+                         unmappable: [])
     }
     
     func localState() -> FfiLocalState? {
@@ -91,11 +117,23 @@ final class FakeMediaSession: MediaSessionProtocol, @unchecked Sendable {
     
     func setRankingThreshold(tiles: UInt32) { }
     
+    func setReceiveVideo(receive: Bool) {
+        state.withLock { $0.receivesVideo = receive }
+    }
+    
+    func receivesVideo() -> Bool {
+        state.withLock { $0.receivesVideo }
+    }
+    
     func setDetailWindow(offset: UInt32, len: UInt32, also: [FfiTileId]) {
         state.withLock { $0.detailWindows.append((offset, len, also)) }
     }
     
     func participants() -> [FfiParticipant] {
+        []
+    }
+    
+    func unverifiedParticipants() -> [String] {
         []
     }
     

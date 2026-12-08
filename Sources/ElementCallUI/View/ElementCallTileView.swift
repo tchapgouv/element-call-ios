@@ -31,6 +31,9 @@ enum ElementCallTileAppearance {
     case fullBleed
     /// Our own tile floating over a small call (019 R2): a smaller card.
     case floating
+    /// Our own tile as the lobby's preview (045): rounded, with no name, the call's count in its
+    /// corner, and no gesture but the flip button's (R36).
+    case lobby
 }
 
 /// One participant: video (or the avatar when the camera is off), name and mic badge, the flip
@@ -61,7 +64,7 @@ struct ElementCallTileView: View, Equatable {
     /// known (019 R4).
     var contentFit: ElementCallTileFit = .standard
     /// Whether a double tap, or VoiceOver's action, may take this tile full screen. Not our own
-    /// tile in a small call (019 R14).
+    /// floating tile (019 R14).
     var allowsFullscreen = true
     /// The device has a camera on each side, so the flip button does something (019 R24).
     var canSwitchCamera = true
@@ -70,6 +73,10 @@ struct ElementCallTileView: View, Equatable {
     /// The corner our own tile floats in, or nil when it is not floating. Spoken in its label, and
     /// the corners it is not in are offered as actions (019 R25, R26).
     var floatingCorner: ElementCallOwnTileCorner?
+    /// The lobby is reading the call: the preview says so over our avatar (045 R59).
+    var isLoading = false
+    /// The camera is refused, which the lobby's preview says to a screen reader (045 R50).
+    var isCameraRefused = false
     /// A screen reader asked to move our floating tile: a drag does not exist for VoiceOver (R25).
     var onMoveToCorner: (ElementCallOwnTileCorner) -> Void = { _ in }
     /// The picture's upright width over height once a frame lands, for a layout that takes its
@@ -113,6 +120,8 @@ struct ElementCallTileView: View, Equatable {
             && lhs.canSwitchCamera == rhs.canSwitchCamera
             && lhs.isFrontCamera == rhs.isFrontCamera
             && lhs.floatingCorner == rhs.floatingCorner
+            && lhs.isLoading == rhs.isLoading
+            && lhs.isCameraRefused == rhs.isCameraRefused
     }
     
     /// How far a camera picture in the spotlight is fitted rather than filled (003 R16): it fills
@@ -124,6 +133,9 @@ struct ElementCallTileView: View, Equatable {
     
     /// The design's avatar on a grid tile.
     static let gridAvatarDiameter: CGFloat = 52
+    /// How far the avatar on a card sits above the card's centre: the design puts 28 pt over it
+    /// and 40 under it on a 120 pt card, which keeps it clear of the name tag below.
+    static let cardAvatarRaise: CGFloat = 6
     /// The design's avatar on a tile that fills the stage or a slot of its own: the spotlight, full
     /// screen and a one-to-one call. The ringing avatar is drawn at it too, so the change to the call
     /// at the pickup is one avatar handing over to an identical one (030 R21).
@@ -132,13 +144,13 @@ struct ElementCallTileView: View, Equatable {
     private var cornerRadius: CGFloat {
         switch appearance {
         case .fullscreen, .spotlight, .fullBleed: 0
-        case .card: 16
+        case .card, .lobby: 16
         case .floating: 12
         }
     }
     
     private var isLarge: Bool {
-        isSpotlight || appearance == .fullscreen || appearance == .fullBleed
+        isSpotlight || appearance == .fullscreen || appearance == .fullBleed || appearance == .lobby
     }
     
     var body: some View {
@@ -150,7 +162,7 @@ struct ElementCallTileView: View, Equatable {
             picture
             
             switch appearance {
-            case .card, .spotlight, .fullBleed, .floating:
+            case .card, .spotlight, .fullBleed, .floating, .lobby:
                 cardChrome
             case .fullscreen:
                 // Drawn by the screen instead, where the controls' clearance is known.
@@ -179,33 +191,52 @@ struct ElementCallTileView: View, Equatable {
         // The name is still spoken when it is not drawn. Our own tile says more, since it shows
         // neither name nor microphone: whether our camera is on, and where it floats (019 R26).
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.tile(tile.id))
+        .accessibilityValue(accessibilityValue)
+        .accessibilityIdentifier(appearance == .lobby ? ElementCallAccessibilityIdentifiers.lobbyPreview : ElementCallAccessibilityIdentifiers.tile(tile.id))
         // A double tap is how VoiceOver activates anything at all, so the gesture is invisible to
         // it: without this the feature does not exist for anyone using it.
         .accessibilityActions {
             if allowsFullscreen {
-                Button("Full screen") { onToggleFullscreen() }
+                Button(L10n.a11yEnterFullscreen) { onToggleFullscreen() }
             }
             if let floatingCorner {
                 ForEach(Self.cornersToMoveTo(from: floatingCorner), id: \.self) { corner in
-                    Button("Move to \(Self.spokenName(of: corner))") { onMoveToCorner(corner) }
+                    Button(Self.moveLabel(to: corner)) { onMoveToCorner(corner) }
                 }
             }
         }
     }
     
     private var accessibilityLabel: Text {
+        // The preview, not a person's tile: our camera, and whether it is on (045 R50).
+        if appearance == .lobby {
+            return Text(L10n.a11yLobbyCamera)
+        }
         if tile.isLocal {
             return Text(Self.ownLabel(name: tile.displayName, hasVideo: tile.hasVideo, corner: floatingCorner))
         }
         guard isNameHidden else { return Text("") }
-        return Text(tile.isScreenShare ? "\(tile.displayName) (Screen share)" : tile.displayName)
+        return Text(tile.isScreenShare ? L10n.sharedScreenName(tile.displayName) : tile.displayName)
     }
     
-    /// "You, camera on, bottom right": the corner only while it floats, since inline it is simply
+    private var accessibilityValue: Text {
+        guard appearance == .lobby else { return Text("") }
+        return Text(Self.lobbyCameraValue(hasVideo: tile.hasVideo, isRefused: isCameraRefused))
+    }
+    
+    /// On, off or not allowed (045 R50): refused is said as such, never as merely off.
+    static func lobbyCameraValue(hasVideo: Bool, isRefused: Bool) -> String {
+        if isRefused {
+            L10n.a11yCameraNotAllowed
+        } else {
+            hasVideo ? L10n.a11yCameraOn : L10n.a11yCameraOff
+        }
+    }
+    
+    /// "You, Camera on, Bottom right": the corner only while it floats, since inline it is simply
     /// the first tile (019 R26, R27).
     static func ownLabel(name: String, hasVideo: Bool, corner: ElementCallOwnTileCorner?) -> String {
-        ([name, hasVideo ? "camera on" : "camera off"] + (corner.map { [spokenName(of: $0)] } ?? [])).joined(separator: ", ")
+        ([name, hasVideo ? L10n.a11yCameraOn : L10n.a11yCameraOff] + (corner.map { [spokenName(of: $0)] } ?? [])).joined(separator: ", ")
     }
     
     /// The other three corners, in reading order (019 R25).
@@ -215,10 +246,21 @@ struct ElementCallTileView: View, Equatable {
     
     static func spokenName(of corner: ElementCallOwnTileCorner) -> String {
         switch corner {
-        case .topLeft: "top left"
-        case .topRight: "top right"
-        case .bottomLeft: "bottom left"
-        case .bottomRight: "bottom right"
+        case .topLeft: L10n.a11yCornerTopLeft
+        case .topRight: L10n.a11yCornerTopRight
+        case .bottomLeft: L10n.a11yCornerBottomLeft
+        case .bottomRight: L10n.a11yCornerBottomRight
+        }
+    }
+    
+    /// A whole sentence per corner rather than "Move to" and a corner's name, which only English
+    /// can join in that order.
+    static func moveLabel(to corner: ElementCallOwnTileCorner) -> String {
+        switch corner {
+        case .topLeft: L10n.a11yMoveToTopLeft
+        case .topRight: L10n.a11yMoveToTopRight
+        case .bottomLeft: L10n.a11yMoveToBottomLeft
+        case .bottomRight: L10n.a11yMoveToBottomRight
         }
     }
     
@@ -226,7 +268,11 @@ struct ElementCallTileView: View, Equatable {
         ZStack {
             style.theme.bgSubtleSecondary
             
-            if tile.hasVideo, !isVideoSuspended {
+            // `hasVideo` stays true through an interruption, because the core ranks on it, so a
+            // remote tile whose media is not arriving is gated here: its renderer would hold the
+            // last frame of someone no longer coming through. Unmounting it takes the frame with it
+            // (034 R34). Not ours, which is the camera in our hand rather than anything received.
+            if tile.hasVideo, !isVideoSuspended, tile.isLocal || !tile.isMediaInterrupted {
                 // The crop opens as the tile grows rather than at the moment it is told to: see
                 // ``AnimatableFit``. A share is fitted at *every* size, not only when it is large:
                 // the stage can put one in a strip cell now that it is a tile of its own, and
@@ -250,13 +296,33 @@ struct ElementCallTileView: View, Equatable {
                         // A tile slot (the spotlight in particular) keeps its view identity when the
                         // tile in it changes; without an explicit identity the renderer would stay
                         // attached to the previous tile's stream.
-                        .id(tile.id)
+                        .id(tile.viewID)
+                        // Both sides of this branch start on the same avatar, the video view's as
+                        // its placeholder, so the swap is instant. The stage animates every change
+                        // to its tiles, and a cross-fade between two identical avatars dips through
+                        // half transparency: the avatar flickered as a camera came on.
+                        .transition(.identity)
                 }
             } else {
                 if appearance == .fullBleed {
                     ElementCallSoundWaves(isSpeaking: tile.isSpeaking, avatarDiameter: Self.largeAvatarDiameter)
                 }
                 avatar
+                    .transition(.identity)
+                if isLoading {
+                    // In the preview's final frame, so nothing moves when loading ends (R59).
+                    ProgressView()
+                        .tint(style.theme.iconPrimary)
+                        .offset(y: Self.largeAvatarDiameter / 2 + 32)
+                        .accessibilityHidden(true)
+                }
+                if appearance == .fullBleed, tile.isMediaInterrupted {
+                    // Under the avatar rather than in the corner where other nameless tiles carry
+                    // it: this tile's corner is under the control bar and the home indicator
+                    // (019 R4). Provisional until design places it.
+                    badge { mediaIndicator }
+                        .offset(y: Self.largeAvatarDiameter / 2 + 24)
+                }
             }
         }
         // The clip shape clips hit testing with it, so without this the corners do not answer.
@@ -351,12 +417,20 @@ struct ElementCallTileView: View, Equatable {
     /// moves as one picture whatever the host draws in it, and is the design's size whatever size the
     /// host draws it at.
     private var avatar: some View {
-        let diameter = isLarge ? Self.largeAvatarDiameter : Self.gridAvatarDiameter
+        var diameter = isLarge ? Self.largeAvatarDiameter : Self.gridAvatarDiameter
+        // The lobby's preview can be short, held sideways under its summary: the avatar keeps inside
+        // it rather than spilling over the chrome (045 R9).
+        if appearance == .lobby, size.height > 0 {
+            diameter = min(diameter, max(Self.gridAvatarDiameter, size.height * 0.6))
+        }
         return style.avatars.avatar(userID: tile.userID,
-                                    displayName: tile.displayName,
+                                    displayName: tile.avatarName ?? tile.displayName,
                                     avatarURL: tile.avatarURL,
                                     size: .full)
             .scaledAvatar(to: diameter)
+            // An offset rather than padding, so a card growing into the spotlight animates the
+            // avatar back to the centre as one move with its scale.
+            .offset(y: appearance == .card && !isLarge ? -Self.cardAvatarRaise : 0)
     }
     
     private var cardChrome: some View {
@@ -377,12 +451,21 @@ struct ElementCallTileView: View, Equatable {
             }
             Spacer()
             HStack(alignment: .bottom, spacing: 4) {
+                if isNameHidden, tile.isMediaInterrupted, appearance != .fullBleed {
+                    // Our floating tile, and every other tile drawn without a name, carry the
+                    // indicator on its own where the name tag would be (034 R23).
+                    badge { mediaIndicator }
+                }
                 if !isNameHidden {
                     badge {
-                        // A screen has no microphone of its own, and a mic glyph on both of one
-                        // person's tiles reads as two people. The share glyph says what the tile
-                        // is instead.
-                        if tile.isScreenShare {
+                        // In the microphone's place, as the design draws it: while nothing arrives
+                        // from them, whether they are muted says nothing.
+                        if tile.isMediaInterrupted {
+                            mediaIndicator
+                        } else if tile.isScreenShare {
+                            // A screen has no microphone of its own, and a mic glyph on both of one
+                            // person's tiles reads as two people. The share glyph says what the
+                            // tile is instead.
                             style.icons.icon(.shareScreen, size: .xSmall, relativeTo: .bodySM)
                         } else if isHandInNamePill, let position = tile.handPosition {
                             // The number between the hand and the name, as on Android (009 C9).
@@ -396,14 +479,14 @@ struct ElementCallTileView: View, Equatable {
                             style.icons.icon(tile.isMicrophoneMuted ? .micOff : .micOn, size: .xSmall, relativeTo: .bodySM)
                         }
                         // Named as well as labelled: a share can sit in a grid cell right beside
-                        // its owner's camera now, so "(Screen share)" on its own no longer says
+                        // its owner's camera now, so "Screen share" on its own no longer says
                         // whose.
-                        Text(tile.isScreenShare ? "\(tile.displayName) (Screen share)" : tile.displayName)
+                        Text(tile.isScreenShare ? L10n.sharedScreenName(tile.displayName) : tile.displayName)
                             .lineLimit(1)
                     }
                 }
                 if let heroStack {
-                    badge { Text("\(heroStack.shown + 1) of \(heroStack.count)") }
+                    badge { Text(L10n.heroPosition(heroStack.shown + 1, heroStack.count)) }
                         // One element, so the identifier lands on something a test can find and
                         // VoiceOver reads the position as one phrase.
                         .accessibilityElement(children: .combine)
@@ -426,16 +509,22 @@ struct ElementCallTileView: View, Equatable {
         isSpotlight && tile.hasHandRaised && !tile.isScreenShare && !isNameHidden
     }
     
+    private var mediaIndicator: some View {
+        ElementCallMediaIndicator(state: tile.mediaState)
+    }
+    
     private var switchCameraButton: some View {
         Button { onAction(.switchCamera) } label: {
             style.icons.icon(.switchCamera, size: .small, relativeTo: .bodySM)
+                .foregroundStyle(style.theme.iconPrimary)
                 .padding(6)
-                .background(Color.black.opacity(0.5), in: Circle())
+                // Interactive, and it has to be: see `ElementCallGlass`.
+                .elementCallGlass(in: Circle(), fallback: style.theme.bgSubtleSecondary, isInteractive: true)
         }
-        .accessibilityLabel("Switch camera")
+        .accessibilityLabel(L10n.a11ySwitchCamera)
         // Which camera is in use, so a VoiceOver user hears what the button changed, and a UI test
         // can tell a tap that reached it from one that did not (019 R22).
-        .accessibilityValue(isFrontCamera ? "Front camera" : "Back camera")
+        .accessibilityValue(isFrontCamera ? L10n.a11yFrontCamera : L10n.a11yBackCamera)
     }
     
     /// Where the picture sits between filled (0) and fitted (1).
@@ -497,7 +586,61 @@ struct ElementCallTileView: View, Equatable {
             .foregroundStyle(style.theme.textPrimary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Color.black.opacity(0.5), in: Capsule())
+            // Opaque, as the design has it: a translucent pill let the picture through, and over a
+            // bright one the name tag's spinner disappeared.
+            .background(style.theme.bgCanvasDefault, in: Capsule())
+    }
+}
+
+/// The name tag's indicator for media that is not reaching the screen (034 R23, R29, R33): read
+/// when focused, never announced. A spinner while it may yet come. Once a member's keys have stayed
+/// away (034 Q8), the key: in the name's colour when theirs has not reached us, in critical red when
+/// the one we hold does not decrypt, and red at once for media sent in clear.
+/// Shared by the tile and the full-screen chrome.
+struct ElementCallMediaIndicator: View {
+    let state: ElementCallTileMediaState
+    
+    @Environment(\.elementCallStyle) private var style
+    
+    var body: some View {
+        switch state {
+        case .keysMissing:
+            keyOff(style.theme.textPrimary).accessibilityLabel(L10n.a11yMediaKeysMissing)
+        case .keyInvalid:
+            keyOff(style.theme.iconCriticalPrimary).accessibilityLabel(L10n.a11yMediaKeyInvalid)
+        case .notEncrypted:
+            keyOff(style.theme.iconCriticalPrimary).accessibilityLabel(L10n.a11yMediaNotEncrypted)
+        case .undecryptable:
+            ElementCallSpinner()
+                .accessibilityLabel(L10n.a11yMediaUndecryptable)
+        case .connecting:
+            ElementCallSpinner()
+                .accessibilityLabel(L10n.a11yMediaConnecting)
+        case .live, .reconnecting:
+            ElementCallSpinner()
+                .accessibilityLabel(L10n.a11yMediaReconnecting)
+        }
+    }
+    
+    private func keyOff(_ tint: Color) -> some View {
+        style.icons.icon(.keyOff, size: .xSmall, relativeTo: .bodySM)
+            .foregroundStyle(tint)
+    }
+}
+
+/// Compound's spinner glyph, turning. Still with reduce motion on, where the glyph alone says it.
+struct ElementCallSpinner: View {
+    @Environment(\.elementCallStyle) private var style
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.elementCallSpinnerTurns) private var turns
+    @State private var isTurning = false
+    
+    var body: some View {
+        style.icons.icon(.spinner, size: .xSmall, relativeTo: .bodySM)
+            .foregroundStyle(style.theme.iconSecondary)
+            .rotationEffect(.degrees(isTurning ? 360 : 0))
+            .animation(reduceMotion ? nil : .linear(duration: 1).repeatForever(autoreverses: false), value: isTurning)
+            .onAppear { isTurning = turns }
     }
 }
 
@@ -531,7 +674,7 @@ struct ElementCallRaisedHandBadge: View {
     }
     
     static func spokenLabel(position: Int) -> String {
-        "Hand raised, number \(position) in the queue"
+        L10n.a11yHandRaisedPosition(position)
     }
 }
 
@@ -571,8 +714,12 @@ struct ElementCallVideoView<Placeholder: View>: View {
     
     @State private var slot = VideoFrameSlot()
     @State private var gate = FrameGate()
+    /// The fan-out our own tile attached to, so it detaches from the same one: the camera's in the
+    /// lobby, which is the session's own after Join (045 R49).
+    @State private var attachedOwnVideo: LocalVideoFanOut?
     /// Only ever set by the example harness. See ``ElementCallPreviewVideo``.
     @Environment(\.elementCallPreviewVideo) private var previewVideo
+    @Environment(\.elementCallOwnVideo) private var ownVideo
     
     var body: some View {
         ZStack {
@@ -606,12 +753,16 @@ struct ElementCallVideoView<Placeholder: View>: View {
                 previewVideo.attach(slot, memberID, kind)
                 return
             }
-            guard let call = callProvider() else { return }
             if isLocal {
-                call.localVideo.attach(slot)
-            } else {
-                call.attachVideo(slot, memberID: memberID, kind: kind)
+                // The attempt's camera, which is the session's too: in the lobby there is no
+                // session yet, and the tile keeps this through the join.
+                let fanOut = callProvider()?.localVideo ?? ownVideo?.fanOut()
+                fanOut?.attach(slot)
+                attachedOwnVideo = fanOut
+                return
             }
+            guard let call = callProvider() else { return }
+            call.attachVideo(slot, memberID: memberID, kind: kind)
         }
         .onDisappear {
             slot.setOnFirstFrame(nil)
@@ -619,12 +770,13 @@ struct ElementCallVideoView<Placeholder: View>: View {
                 previewVideo.detach(slot)
                 return
             }
-            guard let call = callProvider() else { return }
             if isLocal {
-                call.localVideo.detach(slot)
-            } else {
-                call.detachVideo(slot, memberID: memberID, kind: kind)
+                attachedOwnVideo?.detach(slot)
+                attachedOwnVideo = nil
+                return
             }
+            guard let call = callProvider() else { return }
+            call.detachVideo(slot, memberID: memberID, kind: kind)
         }
     }
 }
@@ -645,13 +797,16 @@ struct ElementCallTileView_Previews: PreviewProvider, TestablePreview {
     
     static func tileView(_ tile: ElementCallTile,
                          appearance: ElementCallTileAppearance = .card,
-                         isSpotlight: Bool = false) -> some View {
+                         isSpotlight: Bool = false,
+                         isNameHidden: Bool = false,
+                         size: CGSize = CGSize(width: 180, height: 240)) -> some View {
         ElementCallTileView(tile: tile,
                             callProvider: Fixtures.noCall,
                             isSpotlight: isSpotlight,
                             appearance: appearance,
-                            memberCount: 4) { _ in }
-            .frame(width: 180, height: 240)
+                            memberCount: 4,
+                            isNameHidden: isNameHidden) { _ in }
+            .frame(width: size.width, height: size.height)
             .environment(\.colorScheme, .dark)
     }
     
@@ -673,6 +828,19 @@ struct ElementCallTileView_Previews: PreviewProvider, TestablePreview {
         // size for the same reason it is full screen: cropping a document loses what it was showing.
         tileView(Fixtures.share("Frank"))
             .previewDisplayName("Screen share in a cell")
+        tileView(Fixtures.tile("Dan", hasVideo: true, mediaState: .reconnecting))
+            .previewDisplayName("Reconnecting")
+        tileView(Fixtures.tile("Dan", hasVideo: true, mediaState: .undecryptable), isSpotlight: true)
+            .previewDisplayName("Spotlight undecryptable")
+        tileView(Fixtures.tile("Dan", hasVideo: true, mediaState: .keysMissing))
+            .previewDisplayName("Keys missing")
+        tileView(Fixtures.tile("Dan", hasVideo: true, mediaState: .keyInvalid))
+            .previewDisplayName("Key invalid")
+        tileView(Fixtures.tile("You", isLocal: true, hasVideo: true, mediaState: .reconnecting), appearance: .floating, isNameHidden: true)
+            .previewDisplayName("Our own tile reconnecting")
+        tileView(Fixtures.tile("Dan", hasVideo: true, mediaState: .reconnecting), appearance: .fullBleed, isNameHidden: true,
+                 size: CGSize(width: 375, height: 667))
+            .previewDisplayName("Full bleed reconnecting")
         tileView(Fixtures.tile("Grace", stats: "640x360 @ 30 fps\nasked 640x360\ne2ee: ok\npkts 1200 lost 3"))
             .previewDisplayName("With stats")
         // Bare on purpose: its chrome is ``ElementCallFullscreenChrome``, drawn by the screen.

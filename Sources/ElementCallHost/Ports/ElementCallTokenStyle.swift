@@ -58,6 +58,10 @@ public nonisolated struct ElementCallTokenTheme: ElementCallThemeProtocol {
         colors.iconPrimary
     }
     
+    public var iconSecondary: Color {
+        colors.iconSecondary
+    }
+    
     public var iconQuaternary: Color {
         colors.iconQuaternary
     }
@@ -84,6 +88,10 @@ public nonisolated struct ElementCallTokenTheme: ElementCallThemeProtocol {
     
     public var textCriticalPrimary: Color {
         colors.textCriticalPrimary
+    }
+    
+    public var textDisabled: Color {
+        colors.textDisabled
     }
     
     public var borderSuccessSubtle: Color {
@@ -138,9 +146,20 @@ public nonisolated struct ElementCallTokenIcons: ElementCallIconRenderingProtoco
         // Compound has no Bluetooth glyph yet; design is drawing one.
         case .bluetooth: icons.headphonesSolid
         case .raisedHand: icons.raisedHandSolid
+        case .reaction: icons.reactionSolid
         case .userProfile: icons.userProfileSolid
         case .overflow: icons.overflowHorizontal
+        case .preferences: icons.preferences
+        case .settings: icons.settingsSolid
+        case .developerOptions: icons.advancedSettings
         case .collapse: icons.collapse
+        case .info: icons.infoSolid
+        case .chevronRight: icons.chevronRight
+        case .close: icons.close
+        case .check: icons.check
+        case .error: icons.errorSolid
+        case .spinner: icons.spinner
+        case .keyOff: icons.keyOffSolid
         }
     }
     

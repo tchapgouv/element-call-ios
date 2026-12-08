@@ -40,24 +40,29 @@ struct ElementCallFullscreenChrome: View {
                 style.icons.icon(.collapse)
             }
             .buttonStyle(ElementCallRoundButtonStyle())
-            .accessibilityLabel("Exit full screen")
+            .accessibilityLabel(L10n.a11yExitFullscreen)
             .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.exitFullscreen)
             
             // The room name and the call timer are on the top bar, which full screen has hidden, so
             // the one thing still worth saying is whose picture this is and whether they can be heard.
             HStack(spacing: 4) {
-                style.icons.icon(tile.isMicrophoneMuted ? .micOff : .micOn, size: .xSmall, relativeTo: .bodySM)
+                // The name tag's spinner in the microphone's place, as on the tile (034 R29).
+                if tile.isMediaInterrupted {
+                    ElementCallMediaIndicator(state: tile.mediaState)
+                } else {
+                    style.icons.icon(tile.isMicrophoneMuted ? .micOff : .micOn, size: .xSmall, relativeTo: .bodySM)
+                }
                 // Named as well as labelled, and for the same reason the tile's own pill is: a
-                // share is a tile of its own now, beside its owner's camera, so "(Screen share)"
+                // share is a tile of its own now, beside its owner's camera, so "Screen share"
                 // alone no longer says whose screen you are looking at.
-                Text(tile.isScreenShare ? "\(tile.displayName) (Screen share)" : tile.displayName)
+                Text(tile.isScreenShare ? L10n.sharedScreenName(tile.displayName) : tile.displayName)
                     .lineLimit(1)
             }
             .font(style.theme.bodySMSemibold)
             .foregroundStyle(style.theme.textPrimary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Color.black.opacity(0.5), in: Capsule())
+            .background(style.theme.bgCanvasDefault, in: Capsule())
             .accessibilityElement(children: .combine)
             
             Spacer()
@@ -67,10 +72,12 @@ struct ElementCallFullscreenChrome: View {
             if tile.isLocal, tile.hasVideo {
                 Button { onAction(.switchCamera) } label: {
                     style.icons.icon(.switchCamera, size: .small, relativeTo: .bodySM)
+                        .foregroundStyle(style.theme.iconPrimary)
                         .padding(6)
-                        .background(Color.black.opacity(0.5), in: Circle())
+                        // Interactive, and it has to be: see `ElementCallGlass`.
+                        .elementCallGlass(in: Circle(), fallback: style.theme.bgSubtleSecondary, isInteractive: true)
                 }
-                .accessibilityLabel("Switch camera")
+                .accessibilityLabel(L10n.a11ySwitchCamera)
             }
         }
     }
@@ -104,17 +111,43 @@ struct ElementCallFullscreenHandBadge: View {
 /// full-screen chrome, so the two cannot drift and the stage's clearance stays one number.
 struct ElementCallFloatingControls: View {
     @Bindable var context: ElementCallScreenContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     
     /// How far up from the safe area it sits; the stage keeps the grid's end clear of it.
     static let edgePadding: CGFloat = 12
     static let clearance: CGFloat = ElementCallControlsView.thickness + edgePadding
+    /// Between the bar and the lobby's Join.
+    static let lobbySpacing: CGFloat = 8
+    /// In the lobby, Join is under the bar: what the preview keeps clear of, above the safe area.
+    static let lobbyClearance: CGFloat = clearance + lobbySpacing + ElementCallLobbyJoinButton.height
+    
+    private var isPickerShown: Bool {
+        context.viewState.presentedSheet == .reactions
+    }
     
     var body: some View {
-        VStack(spacing: 0) {
+        let lobby = context.viewState.lobby
+        VStack(spacing: Self.lobbySpacing) {
             Spacer()
+            // Over the stage rather than in the clearance, so the tiles do not move when a hand
+            // goes up. Not under the picker, whose scrim it would show through.
+            if context.viewState.showsRaisedHandBanner, !isPickerShown {
+                ElementCallRaisedHandBanner(context: context)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
             ElementCallControlsView(context: context, axis: .horizontal)
-                .padding(.bottom, Self.edgePadding)
+                .padding(.bottom, lobby == nil ? Self.edgePadding : 0)
+            if let lobby {
+                // Fades at the tap while the bar grows the call's buttons in place (045 R24).
+                ElementCallLobbyJoinButton(lobby: lobby) { context.send(viewAction: .join) }
+                    .frame(maxWidth: ElementCallStageLayout.lobbyMaximumWidth)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, Self.edgePadding)
+                    .transition(.opacity)
+            }
         }
+        .animation(.easeInOut(duration: 0.25), value: context.viewState.showsRaisedHandBanner)
+        .animation(.easeInOut(duration: 0.3), value: lobby == nil)
     }
 }
 

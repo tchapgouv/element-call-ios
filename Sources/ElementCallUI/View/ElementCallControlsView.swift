@@ -21,13 +21,15 @@ struct ElementCallControlsView: View {
     @Environment(\.elementCallStyle) private var style
     var axis: Axis = .horizontal
     
-    /// The bar's thickness across the axis it runs along: a 56 pt button in 8 pt of capsule. The
-    /// same number either way round, which is what lets the stage reserve one clearance for both.
-    static let thickness: CGFloat = 56 + 2 * 8
+    /// Five fit the 375 pt side of the smallest phone at this size, and the bar never holds more
+    /// (`barSlot`). Six would need 44 pt, which design tried and found busy.
+    static let buttonSize: CGFloat = 56
     
-    /// Tighter up the rail than along the bar: five 56 pt buttons at 12 pt apart come to 344 pt,
-    /// which overflows the 375 pt short side of a phone and clipped the mic and the hang-up button
-    /// off both ends. Landscape has width to spare and no height at all.
+    /// The bar's thickness across the axis it runs along: a button in 8 pt of capsule. The same
+    /// number either way round, which is what lets the stage reserve one clearance for both.
+    static let thickness: CGFloat = buttonSize + 2 * 8
+    
+    /// Tighter up the rail than along the bar. Landscape has width to spare and no height at all.
     private var layout: AnyLayout {
         let spacing = Self.spacing(along: axis)
         return axis == .horizontal ? AnyLayout(HStackLayout(spacing: spacing)) : AnyLayout(VStackLayout(spacing: spacing))
@@ -37,53 +39,76 @@ struct ElementCallControlsView: View {
         axis == .horizontal ? 12 : 8
     }
     
-    /// End to end, capsule included. The design's answer to a bar that does not fit is a `…`
-    /// control opening a sheet of what overflowed, which is not built yet, so a test holds this to
-    /// what a phone can take instead (009 R17).
+    /// End to end, capsule included. Five controls is the most the bar holds: what else a call
+    /// offers goes behind `…` (009 R17, `barSlot`). A test holds the five to the smallest phone.
     static func length(controls count: Int, along axis: Axis) -> CGFloat {
-        CGFloat(count) * 56 + CGFloat(count - 1) * spacing(along: axis) + 2 * 8
+        CGFloat(count) * buttonSize + CGFloat(count - 1) * spacing(along: axis) + 2 * 8
     }
     
     var body: some View {
+        buttons
+            .padding(8)
+            // The bar is the glass (R46) and the buttons sit on it with their own fills: design's
+            // decision after seeing the three shapes on a phone. Glass on glass flattens the inner
+            // shapes and a union loses their states, so the buttons are not glass here; the top
+            // bar's buttons and the spotlight's arrows, which have no bar, are.
+            .elementCallGlass(in: Capsule(), fallback: style.theme.bgCanvasDefaultLevel.opacity(0.9))
+    }
+    
+    /// One list across the lobby and the call, so the microphone and the camera keep their identity
+    /// at Join while the call's own buttons grow in beside them (045 R24, C3). The lobby has those
+    /// two and nothing else (R10, R11): the output, the slot and hang-up are the call's.
+    private var buttons: some View {
         layout {
-            controlButton(icon: context.viewState.isMicrophoneMuted ? .micOff : .micOn,
-                          isActive: !context.viewState.isMicrophoneMuted,
-                          label: context.viewState.isMicrophoneMuted ? "Unmute" : "Mute") {
-                context.send(viewAction: .toggleMicrophone)
-            }
-            controlButton(icon: context.viewState.isCameraEnabled ? .videoCall : .videoCallOff,
-                          isActive: context.viewState.isCameraEnabled,
-                          label: context.viewState.isCameraEnabled ? "Turn camera off" : "Turn camera on") {
-                context.send(viewAction: .toggleCamera)
-            }
-            audioRouteButton
-            if context.viewState.showsRaiseHandControl {
-                raisedHandButton
-            }
-            if context.viewState.isScreenSharingEnabled {
-                controlButton(icon: .shareScreen,
-                              isActive: !context.viewState.isScreenSharing,
-                              label: context.viewState.isScreenSharing ? "Stop sharing screen" : "Share screen") {
-                    context.send(viewAction: .toggleScreenShare)
+            microphoneButton
+            cameraButton
+            if context.viewState.lobby == nil {
+                audioRouteButton
+                if let slot = context.viewState.barSlot {
+                    slotButton(slot)
                 }
+                Button {
+                    context.send(viewAction: .hangUp)
+                } label: {
+                    style.icons.icon(.endCall)
+                        .foregroundStyle(.white)
+                        .frame(width: Self.buttonSize, height: Self.buttonSize)
+                        .background(style.theme.bgCriticalPrimary, in: Circle())
+                }
+                .accessibilityLabel(L10n.a11yHangUp)
+                .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.hangUp)
             }
-            Button {
-                context.send(viewAction: .hangUp)
-            } label: {
-                style.icons.icon(.endCall)
-                    .foregroundStyle(.white)
-                    .frame(width: 56, height: 56)
-                    .background(style.theme.bgCriticalPrimary, in: Circle())
-            }
-            .accessibilityLabel("Hang up")
-            .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.hangUp)
         }
-        .padding(8)
-        // The bar is the glass (R46) and the buttons sit on it with their own fills: design's
-        // decision after seeing the three shapes on a phone. Glass on glass flattens the inner
-        // shapes and a union loses their states, so the buttons are not glass here; the top bar's
-        // buttons and the spotlight's arrows, which have no bar, are.
-        .elementCallGlass(in: Capsule(), fallback: style.theme.bgCanvasDefaultLevel.opacity(0.9))
+    }
+    
+    /// In the lobby a refused microphone looks unavailable and still takes the tap, which says why
+    /// (045 R27): disabled, it would leave the user nowhere to tap to find out. Disabled while the
+    /// lobby loads (R59).
+    private var microphoneButton: some View {
+        let state = context.viewState
+        let isRefused = state.lobby?.isMicrophoneRefused ?? false
+        let isOn = !state.isMicrophoneMuted && !isRefused
+        return controlButton(icon: isOn ? .micOn : .micOff,
+                             isActive: isOn,
+                             isEnabled: !(state.lobby?.isLoading ?? false),
+                             looksUnavailable: isRefused,
+                             label: isOn ? L10n.a11yMuteMicrophone : L10n.a11yUnmuteMicrophone) {
+            context.send(viewAction: .toggleMicrophone)
+        }
+    }
+    
+    /// As the microphone, for a refused camera: its tap behaves as in a call (045 R28, 042 C5).
+    private var cameraButton: some View {
+        let state = context.viewState
+        let isRefused = state.lobby?.isCameraRefused ?? false
+        let isOn = state.isCameraEnabled && !isRefused
+        return controlButton(icon: isOn ? .videoCall : .videoCallOff,
+                             isActive: isOn,
+                             isEnabled: !(state.lobby?.isLoading ?? false),
+                             looksUnavailable: isRefused,
+                             label: isOn ? L10n.a11yTurnCameraOff : L10n.a11yTurnCameraOn) {
+            context.send(viewAction: .toggleCamera)
+        }
     }
     
     /// With only the phone's own outputs, a speaker toggle. With a headset, a menu of every output.
@@ -96,8 +121,8 @@ struct ElementCallControlsView: View {
         let state = context.viewState
         if state.hasExternalAudioOutput {
             Menu {
-                Picker("Audio output", selection: Binding(get: { state.audioOutput },
-                                                          set: { $0.map { context.send(viewAction: .selectAudioOutput($0)) } })) {
+                Picker(L10n.audioOutputTitle, selection: Binding(get: { state.audioOutput },
+                                                                 set: { $0.map { context.send(viewAction: .selectAudioOutput($0)) } })) {
                     ForEach(state.audioOutputs) { output in
                         Label(label(for: output), systemImage: systemImage(for: output))
                             .tag(Optional(output))
@@ -107,41 +132,80 @@ struct ElementCallControlsView: View {
             } label: {
                 controlCircle(icon: audioOutputIcon, isActive: isOnEarpiece)
             }
-            .accessibilityLabel("Audio output")
+            .accessibilityLabel(L10n.a11yAudioOutput)
             .accessibilityValue(audioOutputValue)
             // Set here because `control(for:)` reaches only `controlButton`.
             .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.audioOutput)
         } else {
             controlButton(icon: audioOutputIcon,
                           isActive: isOnEarpiece,
-                          label: "Audio output") {
+                          label: L10n.a11yAudioOutput) {
                 context.send(viewAction: .toggleLoudspeaker)
             }
             .accessibilityValue(audioOutputValue)
         }
     }
     
-    /// Shows our hand as the others see it, and progress while a change is with the homeserver
-    /// rather than the tap's result (009 R5). Disabled meanwhile, so a second tap cannot send twice.
+    /// Shows our hand as the user asked for it, which is what our tile shows (009 R5, 034 C12). No
+    /// progress state: a request can wait out an outage, and a tap meanwhile is a reversal, not a
+    /// second send, so there is nothing to block and nothing to spin for.
     private var raisedHandButton: some View {
         let state = context.viewState
         return Button {
             context.send(viewAction: .toggleRaisedHand)
         } label: {
-            if state.isHandPending {
-                ProgressView()
-                    .tint(state.isHandRaised ? style.theme.iconOnSolidPrimary : style.theme.iconPrimary)
-                    .frame(width: 56, height: 56)
-                    .background(state.isHandRaised ? style.theme.bgActionPrimaryRest : style.theme.bgSubtleSecondary, in: Circle())
-            } else {
-                controlCircle(icon: .raisedHand, isActive: !state.isHandRaised)
-            }
+            controlCircle(icon: .raisedHand, isActive: !state.isHandRaised, isEnabled: state.isHandControlEnabled)
         }
-        .disabled(state.isHandPending)
-        .accessibilityLabel(state.isHandRaised ? "Lower hand" : "Raise hand")
-        .accessibilityValue(state.isHandPending ? "Updating" : state.isHandRaised ? "Raised" : "")
+        .disabled(!state.isHandControlEnabled)
+        .accessibilityLabel(state.isHandRaised ? L10n.a11yLowerHand : L10n.a11yRaiseHand)
+        .accessibilityValue(state.isHandControlEnabled ? state.isHandRaised ? L10n.a11yHandRaisedState : "" : L10n.a11yUnavailable)
         // The same identifier `controlButton` would derive, set here because this one is built by hand.
         .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.control(for: .raisedHand))
+    }
+    
+    /// See `barSlot`.
+    @ViewBuilder
+    private func slotButton(_ slot: ElementCallBarSlot) -> some View {
+        switch slot {
+        case .more:
+            // A sheet, not a menu. An iOS 26 menu lifts the whole bar into its own overlay and puts
+            // it back as it closes, drawn over everything: the reaction picker opened from one had
+            // the bar flash over it, however long it waited. Its identifier is set by hand: the
+            // one `control(for: .overflow)` derives is the top bar's.
+            Button {
+                context.send(viewAction: .present(.more))
+            } label: {
+                controlCircle(icon: .overflow, isActive: true)
+            }
+            .accessibilityLabel(L10n.a11yMoreOptions)
+            .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.controlsMore)
+        case .action(let action):
+            actionButton(action)
+        }
+    }
+    
+    /// The one extra action a call offers, as a button of its own.
+    @ViewBuilder
+    private func actionButton(_ action: ElementCallBarAction) -> some View {
+        let state = context.viewState
+        switch action {
+        case .raisedHand:
+            raisedHandButton
+        case .reactions:
+            controlButton(icon: .reaction,
+                          isActive: true,
+                          isEnabled: state.isReactionControlEnabled,
+                          label: L10n.a11ySendReaction) {
+                context.send(viewAction: .present(.reactions))
+            }
+        case .screenShare:
+            controlButton(icon: .shareScreen,
+                          isActive: !state.isScreenSharing,
+                          isEnabled: state.isScreenShareControlEnabled,
+                          label: state.isScreenSharing ? L10n.a11yStopScreenShare : L10n.a11yStartScreenShare) {
+                context.send(viewAction: .toggleScreenShare)
+            }
+        }
     }
     
     /// The earpiece is the resting state; anything else, speaker, headset or car, is highlighted,
@@ -169,9 +233,9 @@ struct ElementCallControlsView: View {
     
     private func label(for output: CallAudioOutput) -> String {
         switch output.kind {
-        case .speaker: style.strings.speaker
-        case .receiver: style.strings.phone
-        case .wired: style.strings.headphones
+        case .speaker: L10n.audioDeviceSpeaker
+        case .receiver: L10n.audioDeviceEarpiece
+        case .wired: L10n.audioDeviceHeadphones
         case .bluetooth, .usb, .car: output.name
         }
     }
@@ -190,22 +254,34 @@ struct ElementCallControlsView: View {
     
     /// `isActive` is the resting state, a dark circle; the inverse is the highlighted white circle
     /// the design uses for mic off, camera off, sharing and any audio output but the earpiece.
+    /// Disabled only by an interruption (034 R15), and said so to a screen reader rather than
+    /// left to a dimmed glyph.
+    ///
+    /// `looksUnavailable` draws a control as disabled while it still takes its tap: the lobby's
+    /// refused microphone and camera, whose tap explains (045 R27, R28).
     private func controlButton(icon: ElementCallIcon,
                                isActive: Bool,
+                               isEnabled: Bool = true,
+                               looksUnavailable: Bool = false,
                                label: String,
                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            controlCircle(icon: icon, isActive: isActive)
+            controlCircle(icon: icon, isActive: isActive, isEnabled: isEnabled && !looksUnavailable)
         }
+        .disabled(!isEnabled)
         .accessibilityLabel(label)
+        .accessibilityValue(isEnabled && !looksUnavailable ? "" : L10n.a11yUnavailable)
         .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.control(for: icon))
     }
     
-    private func controlCircle(icon: ElementCallIcon, isActive: Bool) -> some View {
-        style.icons.icon(icon)
-            .foregroundStyle(isActive ? style.theme.iconPrimary : style.theme.iconOnSolidPrimary)
-            .frame(width: 56, height: 56)
-            .background(isActive ? style.theme.bgSubtleSecondary : style.theme.bgActionPrimaryRest, in: Circle())
+    /// A disabled control is drawn resting, with a faint glyph: never in its highlighted state,
+    /// which would read as on.
+    private func controlCircle(icon: ElementCallIcon, isActive: Bool, isEnabled: Bool = true) -> some View {
+        let isHighlighted = !isActive && isEnabled
+        return style.icons.icon(icon)
+            .foregroundStyle(!isEnabled ? style.theme.iconQuaternary : isHighlighted ? style.theme.iconOnSolidPrimary : style.theme.iconPrimary)
+            .frame(width: Self.buttonSize, height: Self.buttonSize)
+            .background(isHighlighted ? style.theme.bgActionPrimaryRest : style.theme.bgSubtleSecondary, in: Circle())
     }
 }
 
@@ -242,10 +318,22 @@ struct ElementCallControlsView_Previews: PreviewProvider, TestablePreview {
             .environment(\.colorScheme, .dark)
     }
     
-    static func handState(isRaised: Bool, isPending: Bool) -> ElementCallScreenViewState {
+    /// Our server and our media server both away: hand and reactions disabled, the rest untouched.
+    static var interruptedState: ElementCallScreenViewState {
+        var state = ElementCallPreviewFixtures.connected(tiles: ElementCallPreviewFixtures.group)
+        state.isSignallingReachable = false
+        state.isOwnMediaReconnecting = true
+        return state
+    }
+    
+    /// Two people and screen share: the one extra action has the slot itself.
+    static var oneToOneShareState: ElementCallScreenViewState {
+        ElementCallPreviewFixtures.connected(tiles: Array(ElementCallPreviewFixtures.group.prefix(2)), isScreenSharingEnabled: true)
+    }
+    
+    static func handState(isRaised: Bool) -> ElementCallScreenViewState {
         var state = ElementCallPreviewFixtures.connected(tiles: ElementCallPreviewFixtures.group)
         state.isHandRaised = isRaised
-        state.isHandPending = isPending
         return state
     }
     
@@ -261,11 +349,11 @@ struct ElementCallControlsView_Previews: PreviewProvider, TestablePreview {
         controls(ElementCallPreviewFixtures.connected(tiles: ElementCallPreviewFixtures.group,
                                                       audioOutputs: ElementCallPreviewFixtures.headsetAudioOutputs))
             .previewDisplayName("Headset")
-        controls(handState(isRaised: true, isPending: false))
+        controls(handState(isRaised: true))
             .previewDisplayName("Hand raised")
-        controls(handState(isRaised: false, isPending: true))
-            .previewDisplayName("Hand going up")
-        controls(handState(isRaised: true, isPending: true))
-            .previewDisplayName("Hand coming down")
+        controls(interruptedState)
+            .previewDisplayName("Interrupted")
+        controls(oneToOneShareState)
+            .previewDisplayName("One to one with screen share")
     }
 }

@@ -30,6 +30,22 @@ public final class MatrixRTCMediaSession {
     /// Our own tile and whether we are sharing our screen; nil until our membership reaches the
     /// roster. Prefer ``ownTile``, which covers that gap.
     public private(set) var localState: MatrixRTCLocalState?
+    /// What is interrupting the call, cause by cause. Published after the roster and local state of
+    /// the same change, so tiles read when this moves already agree with it (034 C5).
+    public private(set) var interruptions: MatrixRTCInterruptions = .none
+    /// Members the core has reported unable to decrypt for longer than ``keysMissingAfter``, without
+    /// a break.
+    public private(set) var membersMissingKeys: Set<String> = []
+    /// When each member's current spell of being unable to decrypt reaches ``keysMissingAfter``.
+    @ObservationIgnored private var keySpells: [String: Task<Void, Never>] = [:]
+    
+    /// How long a tile shows it is waiting for a member's key before saying the key is missing.
+    /// Counted from the core's report, which already waited out a key rotation (its key grace, C6),
+    /// so the spinner always has this long. Nothing here can tell why a key does not come — a slow
+    /// send, a session that is wedged, a device we do not trust, federation lag — so past this a tile
+    /// says only that it is missing, for that one member (feature-hq 034 Q8). On the call's clock so
+    /// a scenario can step past it.
+    public static let keysMissingAfter: Duration = .seconds(10)
     
     /// Our own tile — and the reason this is not simply `localState?.tile`.
     ///
@@ -56,7 +72,7 @@ public final class MatrixRTCMediaSession {
                              isMicrophoneMuted: !local.isPublishing(.microphone),
                              isSpeaking: false,
                              handRaisedAt: local.handRaisedAt,
-                             isReachable: local.isReachable)
+                             connection: local.connection)
     }
     
     public private(set) var audioLevels: [String: MatrixRTCAudioLevel] = [:]
@@ -112,19 +128,9 @@ public final class MatrixRTCMediaSession {
         Task { @MainActor in self?.setAudioLevel(level, for: self?.localMemberID) }
     }
     
-    @ObservationIgnored private lazy var camera: CameraCapturer = {
-        let capturer = CameraCapturer { [weak self] frame in
-            guard let self else { return }
-            localVideo.offer(frame)
-            if let info = localVideoMeter.record(frame) {
-                Task { @MainActor in self.videoInfos[MatrixRTCStreamRef(memberID: self.localMemberID, kind: .camera)] = info }
-            }
-        }
-        capturer.onInterruption = { [weak self] interrupted in
-            Task { @MainActor in await self?.handleCameraInterruption(interrupted) }
-        }
-        return capturer
-    }()
+    /// The camera, which may already be running: a lobby's preview is handed to the session at Join
+    /// rather than restarted (045 R49). The session publishes a track and attaches it.
+    public let camera: MatrixRTCLocalCamera
     
     /// Lazy so the handler can capture `self`, the way the camera capturer above does.
     @ObservationIgnored private lazy var screenShare: ScreenShareCapturer = {
@@ -136,7 +142,9 @@ public final class MatrixRTCMediaSession {
     }()
     
     /// The self view: frames straight from the camera, mirrored for the front one.
-    public let localVideo = LocalVideoFanOut()
+    public var localVideo: LocalVideoFanOut {
+        camera.video
+    }
     
     private var microphoneTrack: FfiLocalTrack?
     private let localVideoMeter = VideoFrameMeter()
@@ -154,6 +162,12 @@ public final class MatrixRTCMediaSession {
     /// Streams the stage has composed but is not showing: within a scroll of the screen, so kept
     /// subscribed but not sent, and never released by the linger (003 R56, R58).
     private var pausedVideoStreams = Set<MatrixRTCTileID>()
+    /// What the stage last declared, kept apart from the two sets above, which are what is applied.
+    private var stageVisibility: (paused: Set<MatrixRTCTileID>, released: Set<MatrixRTCTileID>) = ([], [])
+    /// Streams drawn by a surface the stage knows nothing of: Picture in Picture. The stage's sets
+    /// stop being updated once it is taken off screen, so a speaker who was a scroll away at that
+    /// moment stays paused in them, and the window shows black when the spotlight moves to them.
+    private var outsideStageVideoStreams = Set<MatrixRTCTileID>()
     private var tasks = [Task<Void, Never>]()
     
     /// Spec 024's default: no join or leave sound once more than this many are in the call.
@@ -165,6 +179,36 @@ public final class MatrixRTCMediaSession {
         get { joinLeaveSoundPolicy.participantCap }
         set { joinLeaveSoundPolicy.participantCap = newValue }
     }
+    
+    /// The codec the camera and a screen share are published with; the microphone is always Auto.
+    /// Set by whoever connected the call, before media is published, and read at each publish
+    /// (043 R16a).
+    public var videoCodec: MatrixRTCVideoCodec = .auto
+    
+    /// The reactions showing now, in order of arrival (037). Each joins once its spread is over and
+    /// leaves four seconds after it arrived; how long it is drawn for, within that, is the UI's.
+    public private(set) var reactions: [MatrixRTCReaction] = []
+    
+    /// What the call does with reactions, from the user's preference. Read as each reaction arrives,
+    /// so a change applies to the next one and leaves those already showing or sounding to finish
+    /// (037 R15). Off until whoever connected the call says otherwise.
+    public var reactionsMode: MatrixRTCReactionsMode = .off {
+        didSet {
+            if reactionsMode == .withSound {
+                audio.prepareReactionSounds()
+            }
+        }
+    }
+    
+    /// Up to half a second, at random, so reactions that one sync delivered together neither rise in
+    /// a line nor fuse into one blare (037 R2b).
+    public nonisolated static let maximumReactionSpread: Duration = .milliseconds(500)
+    
+    @ObservationIgnored private var nextReactionID: UInt64 = 0
+    /// Each reaction's spread and its end, on ``clock``, so a scenario can step through both. Read
+    /// by tests, to know a reaction has been received before they move the clock.
+    @ObservationIgnored private(set) var reactionTimers: [UInt64: [Task<Void, Never>]] = [:]
+    @ObservationIgnored private let reactionSpread: () -> Duration
     
     /// Whether a join or leave sounds. They play through the call's ``CallAudio``.
     @ObservationIgnored private var joinLeaveSoundPolicy: JoinLeaveSoundPolicy
@@ -192,27 +236,47 @@ public final class MatrixRTCMediaSession {
     /// level flush and the stats poll. Injected so a scenario can walk through a linger in one
     /// step; the continuous clock everywhere a session makes the call.
     private let clock: any Clock<Duration>
-    /// Whether turning the camera on opens the device. Off for a scripted call: it has no track to
-    /// send frames into, and the example app that plays scenarios has no camera usage string, so
-    /// opening the device there is a privacy abort. The camera state still changes, so our tile
-    /// follows it and the harness draws its test pattern there.
-    private let capturesCamera: Bool
+    /// Whether publishing the microphone starts its tap. Off for a scripted call, whose track has no
+    /// Rust object to hand frames to; the mute state is still recorded (042's `permission_probe`).
+    private let capturesMicrophone: Bool
     
     /// `audio` defaults to one of its own for a session with no call around it: the harness's and
     /// the tests'.
+    ///
+    /// `camera` is the attempt's, already running when a lobby previewed it. `capturesCamera` only
+    /// shapes the one made when none is given: off for a scripted call, which has no track to send
+    /// frames into, and whose example app has no camera usage string, so opening the device there
+    /// is a privacy abort. The camera state still changes, so our tile follows it and the harness
+    /// draws its test pattern there.
     init(localMemberID: String,
          mediaSession: any MediaSessionProtocol,
          audio: CallAudio = CallAudio(),
          clock: any Clock<Duration> = ContinuousClock(),
-         capturesCamera: Bool = true) {
+         camera: MatrixRTCLocalCamera? = nil,
+         capturesCamera: Bool = true,
+         capturesMicrophone: Bool = true,
+         reactionSpread: @escaping () -> Duration = { .milliseconds(Int.random(in: 0...500)) }) {
         self.localMemberID = localMemberID
         self.audio = audio
         self.mediaSession = mediaSession
         self.clock = clock
-        self.capturesCamera = capturesCamera
+        self.camera = camera ?? MatrixRTCLocalCamera(capturesCamera: capturesCamera)
+        self.capturesMicrophone = capturesMicrophone
+        self.reactionSpread = reactionSpread
         joinLeaveSoundPolicy = JoinLeaveSoundPolicy(participantCap: Self.defaultParticipantCapForJoinLeaveSounds)
         elapsed = stopwatch(clock)
         (events, eventsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(64))
+        isFrontCamera = self.camera.isFrontFacing
+        let meter = localVideoMeter
+        let memberID = localMemberID
+        self.camera.setFrameObserver { [weak self] frame in
+            if let info = meter.record(frame) {
+                Task { @MainActor in self?.videoInfos[MatrixRTCStreamRef(memberID: memberID, kind: .camera)] = info }
+            }
+        }
+        self.camera.setOnInterruption { [weak self] interrupted in
+            Task { @MainActor in await self?.handleCameraInterruption(interrupted) }
+        }
     }
     
     /// Starts the event pump **before** anything announces the call as connected (the stream has no
@@ -227,10 +291,12 @@ public final class MatrixRTCMediaSession {
         tasks.append(Task { [weak self] in await self?.pumpEvents() })
         tasks.append(Task { [weak self] in await self?.pumpTileRoster() })
         tasks.append(Task { [weak self] in await self?.pumpLocalState() })
+        tasks.append(Task { [weak self] in await self?.pumpInterruptions() })
         tasks.append(Task { [weak self] in await self?.pollReceiveStats() })
         seedParticipants()
         apply(mediaSession.roster())
         apply(mediaSession.localState())
+        apply(mediaSession.interruptions())
     }
     
     /// The transport's roster, read once: it is the whole call every time, which is the cost the tile
@@ -277,12 +343,15 @@ public final class MatrixRTCMediaSession {
                                                                                                           numChannels: UInt32(AudioFormat.channelCount)),
                                                                               video: nil,
                                                                               simulcast: false,
-                                                                              muted: muted))
+                                                                              muted: muted,
+                                                                              videoCodec: .auto))
         } catch {
             throw MatrixRTCError.media("Failed to publish the microphone: \(error)")
         }
         microphoneTrack = track
-        microphone.start(track: track)
+        if capturesMicrophone {
+            microphone.start(track: track)
+        }
         // The transport already knows, from the publish. This is what closes the capturer's own gate
         // and records the state.
         await setMicrophoneMuted(muted)
@@ -312,29 +381,27 @@ public final class MatrixRTCMediaSession {
                     // simulcast is not a quality setting: with one layer dynacast pauses the only
                     // encoding nobody's small tile asked for and no video leaves the device.
                     // The size is the one the frames will have, since the layers are derived from it.
-                    let size = capturesCamera ? camera.publishedSize : CameraCaptureFormat.fallbackOutput
+                    let size = camera.publishedSize
                     track = try await mediaSession.publish(options: FfiPublishOptions(kind: .camera,
                                                                                       audio: nil,
                                                                                       video: FfiVideoSourceConfig(width: UInt32(size.width),
                                                                                                                   height: UInt32(size.height)),
                                                                                       simulcast: true,
-                                                                                      muted: false))
+                                                                                      muted: false,
+                                                                                      videoCodec: videoCodec.ffi))
                 } catch {
                     throw MatrixRTCError.media("Failed to publish the camera: \(error)")
                 }
                 cameraTrack = track
             }
-            if capturesCamera {
-                camera.setInterfaceOrientation(currentInterfaceOrientation)
-                try camera.start(track: track)
-                isFrontCamera = camera.isFrontFacing
-            }
+            camera.setInterfaceOrientation(currentInterfaceOrientation)
+            // Attaches to a capture already running, from a lobby, without touching the device.
+            try camera.publish(to: track)
+            isFrontCamera = camera.isFrontFacing
             await setTransportMuted(.camera, muted: false)
         } else {
             await setTransportMuted(.camera, muted: true)
-            if capturesCamera {
-                camera.stop()
-            }
+            camera.stop()
         }
         isCameraEnabled = enabled
         MatrixRTCLog.info("Camera \(enabled ? "enabled" : "disabled") for \(localMemberID)")
@@ -347,11 +414,8 @@ public final class MatrixRTCMediaSession {
     }
     
     public func switchCamera() throws {
-        guard capturesCamera else {
-            isFrontCamera.toggle()
-            return
-        }
-        isFrontCamera = try camera.switchCamera()
+        try camera.switchCamera()
+        isFrontCamera = camera.isFrontFacing
     }
     
     /// Anyone (us included) has video worth showing.
@@ -432,7 +496,6 @@ public final class MatrixRTCMediaSession {
     }
     
     public func updateInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
-        guard capturesCamera else { return }
         camera.setInterfaceOrientation(orientation)
     }
     
@@ -451,7 +514,8 @@ public final class MatrixRTCMediaSession {
                                                                                   video: FfiVideoSourceConfig(width: UInt32(ScreenShareCapturer.maxLongEdge),
                                                                                                               height: UInt32(ScreenShareCapturer.maxLongEdge * 9 / 16)),
                                                                                   simulcast: true,
-                                                                                  muted: false))
+                                                                                  muted: false,
+                                                                                  videoCodec: videoCodec.ffi))
             } catch {
                 throw MatrixRTCError.media("Failed to publish the screen share: \(error)")
             }
@@ -525,11 +589,17 @@ public final class MatrixRTCMediaSession {
     // MARK: - Remote video
     
     /// Attaches a tile's slot to the member's stream, opening the decoder on first attach.
-    public func attachVideo(_ slot: VideoFrameSlot, memberID: String, kind: MatrixRTCStreamKind = .camera) {
+    ///
+    /// A surface outside the stage passes `isOutsideStage`, and its stream is then exempt from
+    /// whatever the stage says about pausing or releasing it until that surface detaches.
+    public func attachVideo(_ slot: VideoFrameSlot, memberID: String, kind: MatrixRTCStreamKind = .camera, isOutsideStage: Bool = false) {
         let key = MatrixRTCStreamRef(memberID: memberID, kind: kind)
+        if isOutsideStage, let tile = key.tileID, outsideStageVideoStreams.insert(tile).inserted {
+            applyVideoVisibility()
+        }
         let source = videoSources[key] ?? {
             let mediaSession = mediaSession
-            let source = RemoteVideoSource(open: {
+            let source = RemoteVideoSource(label: "\(memberID)/\(kind)", open: {
                 mediaSession.videoStream(memberId: memberID, kind: kind.ffi).map(VideoFrameStreamBox.init)
             }, onIdle: { [weak self] in
                 // Nobody draws it any more: stop asking the SFU for it.
@@ -547,6 +617,7 @@ public final class MatrixRTCMediaSession {
         // the diff below would immediately take it away again.
         if let tile = key.tileID {
             releasedVideoStreams.remove(tile)
+            stageVisibility.released.remove(tile)
         }
         // A tile that comes back after the stream went idle (or was released) needs the SFU sending
         // again; the tile's own size report refines this shortly after. A tile mounting into the
@@ -558,9 +629,14 @@ public final class MatrixRTCMediaSession {
         }
     }
     
-    public func detachVideo(_ slot: VideoFrameSlot, memberID: String, kind: MatrixRTCStreamKind = .camera) {
-        videoSources[MatrixRTCStreamRef(memberID: memberID, kind: kind)]?.detach(slot)
+    public func detachVideo(_ slot: VideoFrameSlot, memberID: String, kind: MatrixRTCStreamKind = .camera, isOutsideStage: Bool = false) {
+        let key = MatrixRTCStreamRef(memberID: memberID, kind: kind)
+        videoSources[key]?.detach(slot)
         reportDrawnSize(nil, slot: slot, memberID: memberID, kind: kind)
+        // Back under the stage's say: paused or released again if that is what it last declared.
+        if isOutsideStage, let tile = key.tileID, outsideStageVideoStreams.remove(tile) != nil {
+            applyVideoVisibility()
+        }
     }
     
     /// Drawn sizes per surface, so the SFU is asked for the largest of everything currently showing
@@ -584,6 +660,12 @@ public final class MatrixRTCMediaSession {
                 drawnSizes[key] = sizes
             }
             return
+        }
+        // A drawn slot no source holds (one closed under it) is attached again: a backstop for a
+        // returning member whose stream never announced itself, since the tile's size reports go on.
+        if size != nil, videoSources[key]?.holds(slot) != true {
+            MatrixRTCLog.info("Video \(memberID)/\(kind): a drawn slot is not attached; attaching it again")
+            attachVideo(slot, memberID: memberID, kind: kind)
         }
         var sizes = drawnSizes[key] ?? [:]
         sizes[slot.id] = size
@@ -620,7 +702,7 @@ public final class MatrixRTCMediaSession {
         mediaRequests.async {
             mediaSession.setConstraints(memberId: memberID,
                                         kind: kind.ffi,
-                                        constraints: FfiMediaConstraints(enabled: constraints.isEnabled, visible: constraints.isVisible, detail: detail, lowBandwidth: false))
+                                        constraints: FfiMediaConstraints(enabled: constraints.isEnabled, visible: constraints.isVisible, detail: detail))
         }
     }
     
@@ -669,8 +751,14 @@ public final class MatrixRTCMediaSession {
     /// earlier shape had each tile release itself on the way out, and members who left while off
     /// screen were never restored, because the tile that owed them the call had gone.
     public func setVideoVisibility(paused pausedIDs: Set<MatrixRTCTileID>, released releasedIDs: Set<MatrixRTCTileID>) {
-        let released = releasedIDs.filter { $0.memberID != localMemberID }
-        let paused = pausedIDs.filter { $0.memberID != localMemberID }.subtracting(released)
+        stageVisibility = (pausedIDs, releasedIDs)
+        applyVideoVisibility()
+    }
+    
+    private func applyVideoVisibility() {
+        let exempt = outsideStageVideoStreams
+        let released = stageVisibility.released.filter { $0.memberID != localMemberID }.subtracting(exempt)
+        let paused = stageVisibility.paused.filter { $0.memberID != localMemberID }.subtracting(released).subtracting(exempt)
         guard released != releasedVideoStreams || paused != pausedVideoStreams else { return }
         // Only the streams that changed side need a round trip; setVideoConstraints de-duplicates
         // the rest anyway, but a big call would otherwise walk every stream on every scroll.
@@ -768,19 +856,23 @@ public final class MatrixRTCMediaSession {
         pendingReleases.values.forEach { $0.cancel() }
         pendingReleases.removeAll()
         tasks.forEach { $0.cancel() }
+        keySpells.values.forEach { $0.cancel() }
+        reactionTimers.values.joined().forEach { $0.cancel() }
+        reactionTimers.removeAll()
+        reactions.removeAll()
         tasks.removeAll()
         audioLevelFlush?.cancel()
         audioLevelFlush = nil
         microphone.stop()
-        if capturesCamera {
-            camera.stop()
-        }
+        camera.stop()
         await screenShare.stop()
         playbackSinks.values.forEach { $0.stop() }
         playbackSinks.removeAll()
         videoSources.values.forEach { $0.close() }
         videoSources.removeAll()
         releasedVideoStreams.removeAll()
+        stageVisibility = ([], [])
+        outsideStageVideoStreams.removeAll()
         // Detaches every node media added in one hop. Each `stop()` above only flips a flag and
         // enqueues its detach, so the whole audio teardown costs this actor microseconds rather
         // than blocking it on graph reconfiguration — which is what the render thread used to
@@ -816,6 +908,13 @@ public final class MatrixRTCMediaSession {
         MatrixRTCLog.debug("Local state pump stopped")
     }
     
+    private func pumpInterruptions() async {
+        while !Task.isCancelled, let record = await mediaSession.nextInterruptions() {
+            apply(record)
+        }
+        MatrixRTCLog.debug("Interruptions pump stopped")
+    }
+    
     private func apply(_ roster: FfiTileRoster) {
         let mapped = MatrixRTCTileRoster(roster, localMemberID: localMemberID)
         // Bail before assigning, for the reason `refreshParticipants` gives: every tile view reads
@@ -827,6 +926,24 @@ public final class MatrixRTCMediaSession {
         }
         tiles = mapped
         reconcilePlayback()
+        reconcileKeySpells()
+    }
+    
+    /// From both the tiles and the record: a change reaches the tiles first (C5), and a spell has to
+    /// have begun by then or the tile draws its spinner for the moment in between.
+    private func reconcileKeySpells() {
+        let unableToDecrypt = Set(interruptions.unableToDecrypt)
+            .union(tiles.detail.values.filter { $0.unableToDecrypt != nil }.map(\.memberID))
+        for memberID in Set(keySpells.keys).subtracting(unableToDecrypt) {
+            keySpells.removeValue(forKey: memberID)?.cancel()
+            membersMissingKeys.remove(memberID)
+        }
+        // Kept once it has fired, so a spell that outlasts the wait is not granted a second one.
+        for memberID in unableToDecrypt where keySpells[memberID] == nil {
+            keySpells[memberID] = clock.schedule(after: Self.keysMissingAfter) { [weak self] in
+                self?.membersMissingKeys.insert(memberID)
+            }
+        }
     }
     
     private func apply(_ state: FfiLocalState?) {
@@ -834,6 +951,16 @@ public final class MatrixRTCMediaSession {
         guard mapped != localState else { return }
         localState = mapped
         reconcileScreenShare()
+    }
+    
+    /// Logged whole on every change: it is a handful of short lists, and a rageshake of a call that
+    /// went wrong is read for exactly when each cause came and went.
+    private func apply(_ record: FfiInterruptions) {
+        let mapped = MatrixRTCInterruptions(record)
+        guard mapped != interruptions else { return }
+        MatrixRTCLog.info("Interruptions: \(mapped)")
+        interruptions = mapped
+        reconcileKeySpells()
     }
     
     private func pumpEvents() async {
@@ -862,6 +989,10 @@ public final class MatrixRTCMediaSession {
             playJoinLeaveSound(.leave, for: memberID, participantCount: participantCount)
         case .handRaised(let memberID, _):
             playRaisedHandSound(for: memberID)
+        case .reaction(let memberID, let emoji, let name, let sound):
+            receiveReaction(from: memberID, emoji: emoji, name: name, sound: sound)
+        case .streamStarted(let memberID, let kind):
+            reopenStream(of: memberID, kind: kind)
         default:
             break
         }
@@ -887,6 +1018,34 @@ public final class MatrixRTCMediaSession {
         }
     }
     
+    // MARK: - Reactions
+    
+    /// Which reactions arrive at all is the core's: only while we are in the call, never a replay,
+    /// and never a member's second inside three seconds. What is left here is the user's preference,
+    /// the spread, and how long it lasts.
+    private func receiveReaction(from memberID: String, emoji: String, name: String, sound: String) {
+        let mode = reactionsMode
+        MatrixRTCLog.info("\(memberID) reacted \(name): \(mode)")
+        guard mode != .off else { return }
+        nextReactionID += 1
+        let id = nextReactionID
+        let spread = min(max(reactionSpread(), .zero), Self.maximumReactionSpread)
+        let reaction = MatrixRTCReaction(id: id, memberID: memberID, emoji: emoji, sound: sound, spread: spread)
+        let show = clock.schedule(after: spread) { [weak self] in
+            guard let self else { return }
+            reactions.append(reaction)
+            // With its bubble, not on arrival (R2b); and by the preference it arrived under (R15).
+            if mode == .withSound {
+                audio.playReaction(reaction.sound)
+            }
+        }
+        let end = clock.schedule(after: MatrixRTCReaction.lifetime) { [weak self] in
+            self?.reactions.removeAll { $0.id == id }
+            self?.reactionTimers[id] = nil
+        }
+        reactionTimers[id] = [show, end]
+    }
+    
     /// Reached from the roster only; the dictionary claim keeps a member from being played twice.
     private func playAudio(of memberID: String) {
         guard memberID != localMemberID, playbackSinks[memberID] == nil else { return }
@@ -907,12 +1066,35 @@ public final class MatrixRTCMediaSession {
         MatrixRTCLog.info("Playing audio of \(memberID)")
     }
     
+    /// A stream that starts while we already read it is a new track under the same name: the core
+    /// reports a stream started only after it stopped, and a LiveKit full restart replaces every
+    /// track that way. What we hold reads the old track, which sends nothing again and whose
+    /// `next()` never returns, so neither the roster nor a tile would ever open the new one: after
+    /// a phone came back from 30 s offline, everyone stayed frozen on their last frame.
+    private func reopenStream(of memberID: String, kind: MatrixRTCStreamKind) {
+        switch kind {
+        case .microphone:
+            guard let sink = playbackSinks.removeValue(forKey: memberID) else { return }
+            MatrixRTCLog.info("Reopening the audio of \(memberID) on its new track")
+            sink.stop()
+            playAudio(of: memberID)
+        case .camera, .screenShare:
+            guard let source = videoSources[MatrixRTCStreamRef(memberID: memberID, kind: kind)] else { return }
+            MatrixRTCLog.info("Reopening the \(kind) of \(memberID) on its new track")
+            source.reopen()
+        case .screenShareAudio, .data:
+            break
+        }
+    }
+    
     private func stopPlayback(of memberID: String) {
         playbackSinks.removeValue(forKey: memberID)?.stop()
         audioLevels[memberID] = nil
         pendingAudioLevels[memberID] = nil
-        for key in videoSources.keys where key.memberID == memberID {
-            videoSources.removeValue(forKey: key)?.close()
+        // Suspended rather than closed: see `RemoteVideoSource.suspend`. A tile that does go away
+        // detaches as usual, and the source goes idle like any other.
+        for (key, source) in videoSources where key.memberID == memberID {
+            source.suspend()
         }
     }
     

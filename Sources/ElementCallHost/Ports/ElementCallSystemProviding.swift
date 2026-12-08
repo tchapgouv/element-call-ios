@@ -41,8 +41,8 @@ public nonisolated enum ElementCallEndReason: Sendable, Equatable {
 /// Answering an incoming call is deliberately not here. That arrives as a push and ends in a screen
 /// being presented, which is the host's navigation, and reaches this package as an ordinary
 /// ``ElementCallController/startCall(_:room:)``.
-/// Main-actor bound, unlike ``ElementCallMatrixTransportProtocol``: the Rust core calls the transport from
-/// its own threads, whereas this is only ever reached from the call controller.
+/// Main-actor bound, unlike ``ElementCallMatrixBackendProtocol``: the Rust core calls the backend from its own
+/// threads, whereas this is only ever reached from the call controller.
 @MainActor
 public protocol ElementCallSystemProvidingProtocol: AnyObject {
     /// Reports an outgoing call, or attaches to the ringing call this one answers. Must return only
@@ -52,6 +52,10 @@ public protocol ElementCallSystemProvidingProtocol: AnyObject {
     func reportConnected(roomID: String)
     /// Only ``ElementCallEndReason/local`` is ours to end: the system should hear every other reason
     /// as the call ending on its own, not as us hanging up (spec 030 R32).
+    ///
+    /// Can come without a ``startCall(roomID:displayName:isVideo:)`` when the call stopped at the
+    /// microphone permission (042). End the ringing call answered for this room, if there is one,
+    /// and otherwise ignore it.
     func endCall(roomID: String, reason: ElementCallEndReason)
     /// Mirrors our mute state into the system call UI.
     func setMicrophoneEnabled(_ enabled: Bool, roomID: String)

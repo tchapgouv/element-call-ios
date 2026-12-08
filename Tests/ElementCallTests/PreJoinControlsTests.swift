@@ -35,15 +35,16 @@ struct PreJoinControlsTests {
     /// otherwise.
     private func makeJoiningController(isAudioCall: Bool = false) -> (ElementCallController, ElementCallFakeSystem) {
         let system = ElementCallFakeSystem()
-        let controller = ElementCallController(rtcClient: MatrixRTCClient(transport: ElementCallFakeTransport()),
+        let controller = ElementCallController(backend: ElementCallFakeMatrixBackend(),
                                                system: system,
                                                // The same everything-on options `fake(...)` uses, so
                                                // the two controllers differ only in who holds the ports.
                                                options: ElementCallOptions(isDeveloperModeEnabled: true,
                                                                            isScreenSharingEnabled: true),
                                                style: .stock,
-                                               logger: nil)
-        controller.setPreviewState(callData: .init(isAudioCall: isAudioCall, isStartingCall: true),
+                                               logger: nil,
+                                               permissions: ElementCallFakeMediaPermissions())
+        controller.setPreviewState(callData: .init(intent: isAudioCall ? .audio : .video, isStartingCall: true, skipsLobby: true),
                                    room: ElementCallFakeRoom(),
                                    connection: .joining)
         return (controller, system)
@@ -65,8 +66,19 @@ struct PreJoinControlsTests {
         #expect(isMuted)
     }
     
-    /// Only the disabling direction. Enabling goes through `AVCaptureDevice.requestAccess`, which
-    /// nothing in process can answer for, whereas `if enabled, ...` skips that branch entirely here.
+    /// Enabling, through the faked permissions `fake(...)` grants: no prompt, and the intent holds.
+    @Test
+    func turningTheCameraOnBeforeTheCallExistsIsRemembered() async throws {
+        let controller = ElementCallController.fake(connection: .joining, isAudioCall: true)
+        #expect(!controller.isCameraEnabled)
+        let enabled = deferFulfillment(values { controller.isCameraEnabled }) { $0 }
+        
+        controller.setCameraEnabled(true)
+        
+        let isEnabled = try await enabled.fulfill()
+        #expect(isEnabled)
+    }
+    
     @Test
     func turningTheCameraOffBeforeTheCallExistsIsRemembered() async throws {
         let controller = ElementCallController.fake(connection: .joining)
@@ -77,6 +89,40 @@ struct PreJoinControlsTests {
         
         let isEnabled = try await disabled.fulfill()
         #expect(!isEnabled)
+    }
+    
+    /// The camera follows the intent the room settles, before the join, with no intent from the
+    /// host: a voice call joins with the camera off (045 R17, C24).
+    @Test
+    func theSettledIntentSeedsTheCamera() {
+        let (controller, _) = makeJoiningController()
+        #expect(controller.isCameraEnabled)
+        
+        controller.settledIntent = .audio
+        controller.seedCameraFromSettledIntent()
+        
+        #expect(!controller.isCameraEnabled)
+    }
+    
+    /// A choice the user made while the intent was being settled is kept, not overwritten (C24).
+    @Test
+    func theSettledIntentKeepsTheUsersChoice() async throws {
+        let (controller, _) = makeJoiningController()
+        let disabled = deferFulfillment(values { controller.isCameraEnabled }) { !$0 }
+        controller.setCameraEnabled(false)
+        _ = try await disabled.fulfill()
+        
+        controller.settledIntent = .video
+        controller.seedCameraFromSettledIntent()
+        
+        #expect(!controller.isCameraEnabled)
+    }
+    
+    /// What the controller reads the intent from: the core's, as the join settled it.
+    @Test
+    func theCallReportsTheIntentTheJoinSettledOn() {
+        #expect(MatrixRTCCall(rtcCall: FakeRTCCall(intent: .audio)).intent == .audio)
+        #expect(MatrixRTCCall(rtcCall: FakeRTCCall(intent: .video)).intent == .video)
     }
     
     /// The system call UI is the other way in -- the lock screen, or the CallKit banner -- and a

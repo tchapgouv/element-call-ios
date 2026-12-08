@@ -333,17 +333,17 @@ struct ElementCallStageLayoutTests {
     // MARK: - The detail window (R52, R53)
     
     @Test
-    func theWindowIsTheRankRangeOverTheComposedGridPlusTheSpotlight() {
+    func theWindowIsTheRankRangeOverTheComposedGridPlusTheSpotlight() throws {
         let tiles = [local] + Self.members(60)
         let top = compute(tiles)
         #expect(top.detailWindow.ranks.lowerBound == 0)
-        #expect(top.detailWindow.ranks.upperBound == top.placements.compactMap(\.orderIndex).max()! + 1)
+        #expect(try top.detailWindow.ranks.upperBound == #require(top.placements.compactMap(\.orderIndex).max()) + 1)
         #expect(top.detailWindow.also.isEmpty)
         
         let scrolled = compute(tiles, offset: 2000)
         #expect(scrolled.detailWindow.ranks.lowerBound > 0)
         #expect(scrolled.detailWindow.ranks.lowerBound == scrolled.placements.compactMap(\.orderIndex).min())
-        #expect(scrolled.detailWindow.ranks.upperBound == scrolled.placements.compactMap(\.orderIndex).max()! + 1)
+        #expect(try scrolled.detailWindow.ranks.upperBound == #require(scrolled.placements.compactMap(\.orderIndex).max()) + 1)
         
         // A listen-mode speaker mid-list punches a hole the explicit set covers.
         let speaker = tiles[6]
@@ -548,5 +548,28 @@ struct ElementCallStageLayoutTests {
         #expect(top(landscape: true) == 0)
         #expect(top(landscape: true, banner: 28) == 0)
         #expect(top(fullscreen: true) == 0)
+    }
+}
+
+/// The stage's glow sits at the end of the content and never rises above the screen's bottom edge.
+@Suite("Stage glow")
+@MainActor
+struct StageGlowTests {
+    @Test("A bounce past the end leaves the glow on the screen's bottom edge")
+    func aBouncePastTheEnd() {
+        // 2000 of content, 800 on screen: at the end the visible top is 1200; a bounce takes it to 1300.
+        #expect(ElementCallStage.glowBottom(contentHeight: 2000, visibleTop: 1200, viewportHeight: 800) == 2000)
+        #expect(ElementCallStage.glowBottom(contentHeight: 2000, visibleTop: 1300, viewportHeight: 800) == 2100)
+    }
+    
+    @Test("Scrolled up, the glow stays at the content's end, off screen")
+    func scrolledUp() {
+        #expect(ElementCallStage.glowBottom(contentHeight: 2000, visibleTop: 300, viewportHeight: 800) == 2000)
+    }
+    
+    @Test("Content that fits one screen keeps the glow on the bottom edge, pulled either way")
+    func contentThatFits() {
+        #expect(ElementCallStage.glowBottom(contentHeight: 800, visibleTop: -60, viewportHeight: 800) == 740)
+        #expect(ElementCallStage.glowBottom(contentHeight: 800, visibleTop: 40, viewportHeight: 800) == 840)
     }
 }

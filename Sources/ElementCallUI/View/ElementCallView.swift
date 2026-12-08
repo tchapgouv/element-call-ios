@@ -18,6 +18,7 @@ struct ElementCallView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.elementCallChromeReturnDelay) private var chromeReturnDelay
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var context: ElementCallScreenContext
     /// Measured while drawn and kept while not, so the clearance it reserves can change in the same
     /// transaction as the chrome rather than a layout pass later. Started at what they measure at
@@ -30,6 +31,8 @@ struct ElementCallView: View {
     /// A single tap waiting out ``chromeTapDelay`` before it toggles anything. A second tap within
     /// that is the other half of a double tap, and cancels it.
     @State private var isChromeTapPending = false
+    /// This screen, to ``ElementCallIdleTimer``.
+    @State private var idleTimerScreen = UUID()
     /// The ringing avatar is what the screen is about, so a screen reader starts there (030 R22).
     @AccessibilityFocusState private var isRingingAvatarFocused: Bool
     let pictureInPictureSourceView: UIView
@@ -44,9 +47,15 @@ struct ElementCallView: View {
         GeometryReader { geometry in
             let isLandscape = geometry.size.width > geometry.size.height
             ZStack {
-                // Minimized (bar or Picture in Picture): nothing mounted, so the tiles' streams close
-                // and only the window's own slot keeps decoding.
-                if context.viewState.isMaximized {
+                // A failed call is over: its screen says why and offers the way out, and nothing
+                // of the call is left to draw (034 R27).
+                if case .failed(let failure) = context.viewState.connection {
+                    ElementCallFailureView(failure: failure,
+                                           primaryAction: Self.primaryAction(for: failure) { context.send(viewAction: $0) },
+                                           onClose: { context.send(viewAction: .hangUp) })
+                } else if context.viewState.isMaximized {
+                    // Minimized (bar or Picture in Picture): nothing mounted, so the tiles' streams
+                    // close and only the window's own slot keeps decoding.
                     style.theme.bgCanvasDefault.ignoresSafeArea()
                     
                     // The whole container, whatever the chrome is doing: the chrome is drawn over
@@ -54,13 +63,20 @@ struct ElementCallView: View {
                     // giving up its frame. A frame that changes height makes the scroller clamp its
                     // offset unasked, and a margin is the one change UIKit applies without moving
                     // the content under a finger (R6).
-                    content(isLandscape: isLandscape)
+                    content(isLandscape: isLandscape, stageWidth: geometry.size.width)
                         // A fitted picture is centred on what it is given, so full screen gives
                         // it the screen: centred on the notch-shaped remainder instead, the
                         // letterbox above and below would not match. A small call's full-bleed
                         // picture likewise (019 R4); its top and bottom the stage reaches
                         // already, so only the sides are given up here.
                         .ignoresSafeArea(.container, edges: fullscreenTile != nil ? .all : isFullBleed ? .horizontal : [])
+                    
+                    // Over the stage and any full-screen tile, under every control: bubbles rise from
+                    // behind the control bar, and show whether the chrome does or not (037 R8). The
+                    // whole screen, so they come up from its bottom edge and leave past its top.
+                    ElementCallReactionsOverlay(reactions: context.viewState.reactions)
+                        .ignoresSafeArea()
+                        .zIndex(0.5)
                     
                     // Every overlay gets an explicit z position. A view leaving a `ZStack` without
                     // one is drawn behind its siblings for the length of its removal, so the
@@ -77,6 +93,16 @@ struct ElementCallView: View {
                             ElementCallFullscreenHandBadge(position: position)
                                 .zIndex(2)
                         }
+                        // With the chrome, for now, though R35 has it stay while the chrome is
+                        // hidden: over a tile it hides the picture. Provisional until design
+                        // decides; the announcement still goes either way. Level with the exit
+                        // button.
+                        if !context.viewState.interruptions.isEmpty, context.isFullscreenChromeVisible {
+                            ElementCallInterruptionsIndicator(interruptions: context.viewState.interruptions)
+                                .padding(.top, 7)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                                .zIndex(3)
+                        }
                         if context.isFullscreenChromeVisible {
                             ElementCallFullscreenChrome(tile: fullscreenTile,
                                                         context: context,
@@ -86,12 +112,33 @@ struct ElementCallView: View {
                                 .transition(.opacity)
                                 .zIndex(2)
                         }
+                    } else if isLandscape, let lobby = context.viewState.lobby {
+                        // Beside the preview rather than under it (Q5), as Android's lobby is.
+                        ElementCallLobbyPanel(context: context, lobby: lobby)
+                            .frame(width: ElementCallLobbyPanel.width(in: geometry.size.width))
+                            .padding(.top, topBarHeight + Self.topChromeSpacing)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                            .transition(.opacity)
+                            .zIndex(2)
                     } else {
                         ElementCallFloatingControls(context: context)
                             .chromeSlide(isVisible: isStageChromeVisible,
                                          by: Self.controlsClearance + geometry.safeAreaInsets.bottom,
                                          reduceMotion: reduceMotion)
                             .zIndex(2)
+                    }
+                    
+                    // Over everything, the full-screen controls included, since it is opened from
+                    // either bar (009 R30). Two views so each has its own transition: a transition
+                    // applies only to the view inserted, never to its children, and the card should
+                    // rise from the edge while the call behind it only darkens.
+                    if context.viewState.presentedSheet == .reactions {
+                        ElementCallReactionPickerScrim(context: context)
+                            .transition(.opacity)
+                            .zIndex(4)
+                        ElementCallReactionPicker(context: context)
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+                            .zIndex(5)
                     }
                 } else {
                     Color.clear
@@ -102,11 +149,19 @@ struct ElementCallView: View {
             .animation(.easeInOut(duration: 0.25), value: context.viewState.isScreenSharing)
             .animation(.easeInOut(duration: 0.3), value: isStageShown)
             .animation(.easeInOut(duration: 0.3), value: context.viewState.isRinging)
+            .animation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.35, bounce: 0.1),
+                       value: context.viewState.presentedSheet == .reactions)
             .frame(width: geometry.size.width, height: geometry.size.height)
             // In landscape the status bar goes with the chrome; in portrait it stays (R8, R9).
             .statusBarHidden(fullscreenTile != nil ? !context.isFullscreenChromeVisible : isTopBarHideable(isLandscape: isLandscape) && !isStageChromeVisible)
             .onChange(of: isLandscape) { _, isLandscape in
                 applyStageChrome(.rotated(isLandscape: isLandscape))
+                closeReactionsSheet()
+            }
+            // Announced as it comes and goes, never per entry, so an outage is one sentence rather
+            // than a burst (034 R40).
+            .onChange(of: context.viewState.interruptions.isEmpty) { _, isEmpty in
+                AccessibilityNotification.Announcement(isEmpty ? L10n.interruptionsResolved : L10n.interruptions).post()
             }
             .onChange(of: context.viewState.isRinging, initial: true) { wasRinging, isRinging in
                 if isRinging {
@@ -117,6 +172,26 @@ struct ElementCallView: View {
             }
         }
         .environment(\.colorScheme, .dark)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                closeReactionsSheet()
+            }
+        }
+        .sheet(item: presentedSheet) { sheet in
+            Group {
+                switch sheet {
+                case .preferences: ElementCallPreferencesSheet(context: context)
+                case .developerOptions: ElementCallDeveloperOptionsSheet(context: context)
+                case .more, .reactions: ElementCallMoreSheet(context: context)
+                }
+            }
+            // A sheet is a presentation of its own, which takes the window's appearance rather
+            // than the call's: without this it came up light over the dark call on a phone in
+            // light mode. The environment value covers its content and the preference its
+            // container, glass and all.
+            .environment(\.colorScheme, .dark)
+            .preferredColorScheme(.dark)
+        }
         .alert(context.alertInfo?.title ?? "",
                isPresented: Binding(get: { context.alertInfo != nil },
                                     set: {
@@ -124,8 +199,17 @@ struct ElementCallView: View {
                                             context.alertInfo = nil
                                         }
                                     }),
-               presenting: context.alertInfo) { _ in
-            Button("OK") { context.alertInfo = nil }
+               presenting: context.alertInfo) { alert in
+            switch alert.action {
+            case .openSettings:
+                Button(L10n.actionOpenSettings) {
+                    context.alertInfo = nil
+                    context.send(viewAction: .openSettings)
+                }
+                Button(L10n.actionCancel, role: .cancel) { context.alertInfo = nil }
+            case nil:
+                Button(L10n.ok) { context.alertInfo = nil }
+            }
         } message: { alert in
             Text(alert.message)
         }
@@ -167,8 +251,8 @@ struct ElementCallView: View {
                   !tiles.contains(where: { $0.id == tileID }) else { return }
             setFullscreen(nil, byDeparture: true)
         }
-        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
-        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .onAppear { ElementCallIdleTimer.shared.screenAppeared(idleTimerScreen) }
+        .onDisappear { ElementCallIdleTimer.shared.screenDisappeared(idleTimerScreen) }
     }
     
     /// The stage is gone while minimized, so nothing declares the window. A small head range plus
@@ -208,7 +292,8 @@ struct ElementCallView: View {
     /// The top bar and the control bar, shown and hidden as one (017 R1). Until the stage is up
     /// there is nothing to look at, and hang up has to stay in reach (R13).
     private var isStageChromeVisible: Bool {
-        !isStageShown || context.stageChrome.isVisible
+        // Pinned in the lobby, as while ringing: its controls are the point (045 C17).
+        !isStageShown || context.viewState.lobby != nil || context.stageChrome.isVisible
     }
     
     /// One picture behind all the chrome: a one-to-one small call (019 R4).
@@ -231,6 +316,26 @@ struct ElementCallView: View {
         return .init(top: top, bottom: isVisible ? Self.controlsClearance : 0)
     }
     
+    /// What the lobby's preview keeps clear of: the top bar, which floats over the stage in landscape
+    /// and sits above it in portrait, and the bar and Join below it (045 C3). Here rather than in the
+    /// layout, so design can move the pieces (Q5, Q8).
+    ///
+    /// The summary's space is kept whether or not it says anything, so the preview never moves (R41,
+    /// R57).
+    ///
+    /// Held sideways, the summary, the bar and Join are a column beside the preview instead, which
+    /// keeps clear of the top bar only (Q5).
+    private func lobbyInsets(isLandscape: Bool, width: CGFloat) -> ElementCallStageLayout.LobbyInsets {
+        if isLandscape {
+            return .init(top: topBarHeight + Self.topChromeSpacing,
+                         bottom: ElementCallStageLayout.Metrics.spacing,
+                         trailing: ElementCallLobbyPanel.width(in: width))
+        }
+        let summary = ElementCallLobbySummary.height + Self.topChromeSpacing
+        return .init(top: summary,
+                     bottom: ElementCallFloatingControls.lobbyClearance + ElementCallStageLayout.Metrics.spacing)
+    }
+    
     /// Whether the top bar goes with the control bar: in landscape (017 R1), and in a one-to-one
     /// call, whose picture is the whole screen (019 R30). Elsewhere in portrait it stays (017 R30).
     private func isTopBarHideable(isLandscape: Bool) -> Bool {
@@ -238,13 +343,38 @@ struct ElementCallView: View {
     }
     
     /// Whether the stage is what the screen shows, rather than the spinner of a call not yet joined.
+    /// Our provisional tile, from a lobby, is drawn and still not the call on the stage: until the
+    /// call is, the chrome stays (014 R13, 045 C5).
     private var isStageShown: Bool {
         let state = context.viewState
-        return state.connection == .connected || !state.tiles.isEmpty
+        return state.connection == .connected || state.tiles.contains { $0.id != .ownCamera }
     }
     
     /// Assigned only on a change: the context is observed, and the scroll reports a direction many
     /// times a second while the answer stays the same.
+    /// The system sheets. The picker is not one of them: it is drawn over the call, so More hands
+    /// over to it by its sheet going down as the picker comes up.
+    private var presentedSheet: Binding<ElementCallSheet?> {
+        Binding {
+            context.viewState.presentedSheet == .reactions ? nil : context.viewState.presentedSheet
+        } set: { sheet in
+            // Only a swipe down closes the state: the sheet also goes when More hands over to the
+            // picker, which must not close the picker with it.
+            if sheet == nil, context.viewState.presentedSheet != .reactions {
+                context.send(viewAction: .dismissSheet)
+            }
+        }
+    }
+    
+    /// The picker closes when the phone turns or the app goes to the background, and does not come
+    /// back: it was opened for a moment that has passed (009 R27). The settings sheets stay, being
+    /// settings (037 R12a, 043 R5).
+    private func closeReactionsSheet() {
+        if let sheet = context.viewState.presentedSheet, !sheet.isSettings {
+            context.send(viewAction: .dismissSheet)
+        }
+    }
+    
     private func applyStageChrome(_ event: ElementCallChromeVisibility.Event) {
         var chrome = context.stageChrome
         chrome.apply(event)
@@ -296,7 +426,8 @@ struct ElementCallView: View {
     /// Room above the stage's content for whatever is drawn over its top. Landscape draws over the
     /// picture and keeps nothing clear (R4). Portrait keeps the top bar and the banner clear, and
     /// the top bar never leaves in portrait (R30), so this changes only with the banner. Full
-    /// screen runs under everything.
+    /// screen runs under everything. The interruptions indicator is not here: it floats over the
+    /// stage, as the design draws it, so an outage moves no tile.
     static func topClearance(isLandscape: Bool, isFullscreen: Bool, topBarHeight: CGFloat, bannerHeight: CGFloat?) -> CGFloat {
         guard !isLandscape, !isFullscreen else { return 0 }
         var clearance = topBarHeight + topChromeSpacing
@@ -317,6 +448,7 @@ struct ElementCallView: View {
     private func topChrome(isLandscape: Bool, safeArea: EdgeInsets, isOverPicture: Bool) -> some View {
         let isVisible = !isTopBarHideable(isLandscape: isLandscape) || isStageChromeVisible
         let isSharing = context.viewState.isScreenSharing
+        let isInterrupted = !context.viewState.interruptions.isEmpty
         return ZStack(alignment: .top) {
             if isLandscape {
                 LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom)
@@ -351,12 +483,27 @@ struct ElementCallView: View {
                     .padding(.horizontal, 16)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { topBarHeight = $0 }
                     .chromeSlide(isVisible: isVisible, by: -(topBarHeight + safeArea.top + Self.topChromeSpacing), reduceMotion: reduceMotion)
+                if let lobby = context.viewState.lobby, !isLandscape {
+                    ElementCallLobbySummary(lobby: lobby, isAudioCall: context.viewState.isAudioCall)
+                        .padding(.horizontal, 16)
+                }
                 if isSharing {
                     screenShareBanner
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bannerHeight = $0 }
                         // Up into the top bar's place while it is away.
                         .offset(y: isVisible ? 0 : -(topBarHeight + Self.topChromeSpacing))
                         .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                // Over the stage rather than above it, so it reserves no room and no tile moves when
+                // it comes. Shown with the control bar, for now, though R35 has it stay while the
+                // chrome is hidden: it floats over the tiles and hides their pictures. Provisional
+                // until design decides; the announcement still goes either way. No transition of
+                // its own, so with the chrome up it appears at once.
+                if isInterrupted, isStageChromeVisible {
+                    ElementCallInterruptionsIndicator(interruptions: context.viewState.interruptions)
+                        // Inside the stage's top edge by what the tile insets its own pills by, so
+                        // it sits level with the spotlight's people count, as the design has it.
+                        .padding(.top, 8)
                 }
             }
         }
@@ -367,16 +514,27 @@ struct ElementCallView: View {
     
     private var topBar: some View {
         HStack(spacing: 8) {
-            Button { context.send(viewAction: .minimize) } label: {
-                style.icons.icon(.collapse)
+            if context.viewState.lobby != nil {
+                // Close, which closes the call screen: a lobby is never minimised (045 R20, R33).
+                // Not the collapse glyph, which means minimise everywhere else on this screen.
+                Button { context.send(viewAction: .hangUp) } label: {
+                    style.icons.icon(.close)
+                }
+                .buttonStyle(ElementCallRoundButtonStyle())
+                .accessibilityLabel(L10n.actionClose)
+                .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.lobbyClose)
+            } else {
+                Button { context.send(viewAction: .minimize) } label: {
+                    style.icons.icon(.collapse)
+                }
+                .buttonStyle(ElementCallRoundButtonStyle())
+                .accessibilityLabel(L10n.actionBack)
+                // The same omission as the one fixed for `.more` below, and for the same reason: the
+                // top bar does not go through `ElementCallControlsView.controlButton`, which is the
+                // only caller of `control(for:)`, so a constant that exists and is pinned by name in
+                // the identifier tests still reached no view and nothing could tap this button.
+                .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.minimize)
             }
-            .buttonStyle(ElementCallRoundButtonStyle())
-            .accessibilityLabel(style.strings.back)
-            // The same omission as the one fixed for `.more` below, and for the same reason: the
-            // top bar does not go through `ElementCallControlsView.controlButton`, which is the
-            // only caller of `control(for:)`, so a constant that exists and is pinned by name in
-            // the identifier tests still reached no view and nothing could tap this button.
-            .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.minimize)
             
             Spacer()
             
@@ -390,49 +548,54 @@ struct ElementCallView: View {
             
             Spacer()
             
-            // The diagnostics menu, and only that. Screen sharing used to be duplicated here from
-            // the control bar, which is where a user actually reaches for it; the audio test tone
-            // that used to sit alongside the stats overlay is gone entirely.
-            //
-            // The version row is why the menu is never empty, which matters because everything else
-            // in it is gated. Unlocalised, like the toggle: neither is a product string.
+            // The settings menu: every item opens a sheet of its own (043 R5). Entries the design has
+            // to come go above these two, which always end the menu (R3), and Developer options is
+            // offered only with the host's developer mode (R4).
             Menu {
-                // Absent rather than inert when developer mode is off. The toggle was always shown
-                // and the controller silently refused the tap, which looked like a broken toggle.
-                //
-                // A nested Menu is a submenu, which keeps the diagnostics one level down and leaves
-                // the top level to things a user might actually want. The Toggle inside renders as
-                // a checked menu item, so the checkmark is the state: there is no need to say
-                // "show/hide" in the label, and a plain Button would lose that.
+                Button { context.send(viewAction: .present(.preferences)) } label: {
+                    Label { Text(L10n.preferencesTitle) } icon: { style.icons.icon(.preferences) }
+                }
+                .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.preferences)
                 if context.viewState.isDeveloperModeEnabled {
-                    Menu("Developer Options") {
-                        Toggle("Tile stats", isOn: Binding(get: { context.viewState.isTileStatsVisible }, set: { _ in context.send(viewAction: .toggleTileStats) }))
+                    Button { context.send(viewAction: .present(.developerOptions)) } label: {
+                        Label { Text(L10n.preferencesDeveloperOptions) } icon: { style.icons.icon(.developerOptions) }
                     }
-                    Divider()
+                    .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.developerOptions)
                 }
-                // A disabled button rather than a Section header or a bare Text: an empty Section
-                // is dropped by SwiftUI, and a Menu does not render loose Text. Disabled gives a
-                // dimmed, unselectable row, which is what this is.
-                //
-                // One row with a second Text rather than two rows: a menu ignores `.font`, and the
-                // second Text is drawn as the system's smaller subtitle, which is the only way to
-                // make the core line smaller.
-                Button { } label: {
-                    Text("version: \(ElementCallVersion.current)")
-                    Text("matrix-rust-rtc \(ElementCallVersion.core)")
-                }
-                .disabled(true)
-                // The menu draws the subtitle but leaves it out of the row's label, so VoiceOver,
-                // and the UI test, would only ever hear the first line.
-                .accessibilityLabel("version: \(ElementCallVersion.current), matrix-rust-rtc \(ElementCallVersion.core)")
             } label: {
-                style.icons.icon(.overflow)
+                style.icons.icon(.settings)
             }
             .buttonStyle(ElementCallRoundButtonStyle())
             // Applied here rather than through `control(for:)`, which only the control bar calls.
             // The constant existed and was pinned by name in the identifier tests, but reached no
             // view, so nothing could find this button — including the UI test that reads the menu.
-            .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.more)
+            .accessibilityIdentifier(ElementCallAccessibilityIdentifiers.settings)
+            .accessibilityLabel(L10n.a11ySettings)
+        }
+    }
+    
+    /// The fix a failure offers beside Close. Each ends the call as Close does: it has failed, and
+    /// the user starts it again.
+    /// - Open settings, for a refused microphone; the user starts again after a grant (042 C2, C7).
+    /// - Use Room state, for an MSC join that failed: the format is only reachable from inside a
+    ///   call, so without this a stored MSC would fail every join and leave no way back (043 R18a).
+    static func primaryAction(for failure: ElementCallFailure,
+                              send: @escaping (ElementCallScreenViewAction) -> Void) -> ElementCallFailureView.PrimaryAction? {
+        switch failure {
+        case .microphoneRefused:
+            ElementCallFailureView.PrimaryAction(title: L10n.actionOpenSettings,
+                                                 identifier: ElementCallAccessibilityIdentifiers.failureOpenSettings) {
+                send(.openSettings)
+                send(.hangUp)
+            }
+        case .mscJoinFailed:
+            ElementCallFailureView.PrimaryAction(title: L10n.failureUseRoomState,
+                                                 identifier: ElementCallAccessibilityIdentifiers.failureUseRoomState) {
+                send(.setMembershipFormat(.roomState))
+                send(.hangUp)
+            }
+        default:
+            nil
         }
     }
     
@@ -440,10 +603,10 @@ struct ElementCallView: View {
     private var screenShareBanner: some View {
         HStack(spacing: 8) {
             style.icons.icon(.shareScreen, size: .xSmall, relativeTo: .bodySMSemibold)
-            Text("You\u{2019}re sharing your screen")
+            Text(L10n.sharingYourScreen)
                 .font(style.theme.bodySMSemibold)
                 .lineLimit(1)
-            Button(style.strings.stop) {
+            Button(L10n.actionStop) {
                 context.send(viewAction: .toggleScreenShare)
             }
             .font(style.theme.bodySMSemibold)
@@ -461,15 +624,20 @@ struct ElementCallView: View {
     @ViewBuilder
     private var statusLine: some View {
         switch context.viewState.connection {
+        case .lobby:
+            // Nothing: the lobby is not joining anything until Join (045 R6).
+            EmptyView()
         case .idle, .joining:
-            Text("Joining…").font(style.theme.bodySM).foregroundStyle(style.theme.textSecondary)
+            // From a lobby this is the joining state R23 asks for: our tile is already on the stage,
+            // so no spinner says it (Android's appendix, item 7).
+            Text(L10n.joining).font(style.theme.bodySM).foregroundStyle(style.theme.textSecondary)
         case .connectingMedia:
-            Text("Connecting…").font(style.theme.bodySM).foregroundStyle(style.theme.textSecondary)
+            Text(L10n.connecting).font(style.theme.bodySM).foregroundStyle(style.theme.textSecondary)
         case .calling:
             HStack(spacing: 4) {
                 style.icons.icon(context.viewState.isAudioCall ? .voiceCall : .videoCall, size: .xSmall, relativeTo: .bodySM)
                     .accessibilityHidden(true)
-                Text(style.strings.calling)
+                Text(L10n.calling)
             }
             .font(style.theme.bodySM)
             .foregroundStyle(style.theme.textSecondary)
@@ -481,18 +649,16 @@ struct ElementCallView: View {
                     .monospacedDigit()
             }
         case .ended:
-            Text("Call ended").font(style.theme.bodySM).foregroundStyle(style.theme.textSecondary)
-        case .failed(let message):
-            Text(message).font(style.theme.bodySM).foregroundStyle(style.theme.textCriticalPrimary).lineLimit(2)
+            Text(L10n.callEnded).font(style.theme.bodySM).foregroundStyle(style.theme.textSecondary)
+        case .failed(let failure):
+            Text(failure.text).font(style.theme.bodySM).foregroundStyle(style.theme.textCriticalPrimary).lineLimit(2)
         }
     }
     
     /// A direct call's duration sits over the other person's picture or the scrim on it, where the
     /// secondary grey all but disappears; elsewhere the band behind the top bar is the canvas.
     private var durationColour: Color {
-        if context.viewState.isMediaDegraded {
-            style.theme.textCriticalPrimary
-        } else if context.viewState.isDirect {
+        if context.viewState.isDirect {
             style.theme.textPrimary
         } else {
             style.theme.textSecondary
@@ -510,7 +676,7 @@ struct ElementCallView: View {
     static let topChromeSpacing: CGFloat = 12
     
     @ViewBuilder
-    private func content(isLandscape: Bool) -> some View {
+    private func content(isLandscape: Bool, stageWidth: CGFloat) -> some View {
         let state = context.viewState
         // The spinner means "no call yet". That used to be the same thing as "no tiles" and is not
         // any more: the model's ranked list is *empty* when you are the only person in the call, and
@@ -546,7 +712,10 @@ struct ElementCallView: View {
                              canSwitchCamera: state.canSwitchCamera,
                              isFrontCamera: state.isFrontCamera,
                              scrollRequest: context.scrollRequest,
-                             memberCount: state.memberCount,
+                             memberCount: state.lobby?.memberCount ?? state.memberCount,
+                             lobbyInsets: state.lobby.map { _ in lobbyInsets(isLandscape: isLandscape, width: stageWidth) },
+                             isLobbyLoading: state.lobby?.isLoading ?? false,
+                             isCameraRefused: state.lobby?.isCameraRefused ?? false,
                              pictureInPictureSourceView: pictureInPictureSourceView,
                              callProvider: callProvider,
                              topClearance: Self.topClearance(isLandscape: isLandscape,
@@ -585,7 +754,7 @@ struct ElementCallView: View {
 
 struct ElementCallView_Previews: PreviewProvider, TestablePreview {
     static let joiningViewModel = ElementCallScreenPreviewFactory.makeViewModel(connection: .joining)
-    static let failedViewModel = ElementCallScreenPreviewFactory.makeViewModel(connection: .failed("Homeserver offers no LiveKit transport"))
+    static let failedViewModel = ElementCallScreenPreviewFactory.makeViewModel(connection: .failed(.other("Homeserver offers no LiveKit transport")))
     
     static func screen(_ state: ElementCallScreenViewState) -> some View {
         ElementCallView(context: .preview(state: state),
@@ -609,6 +778,22 @@ struct ElementCallView_Previews: PreviewProvider, TestablePreview {
     static func chrome(isVisible: Bool, tiles: [ElementCallTile] = ElementCallPreviewFixtures.group) -> some View {
         let context = ElementCallScreenContext.preview(state: ElementCallPreviewFixtures.connected(tiles: tiles))
         context.stageChrome = .pinned(isVisible: isVisible)
+        return ElementCallView(context: context,
+                               pictureInPictureSourceView: UIView(),
+                               callProvider: ElementCallPreviewFixtures.noCall)
+    }
+    
+    /// Our server away and Dan's media server too: the indicator over the stage, which goes with the
+    /// chrome for now, and Dan drawn as his avatar with the name tag's spinner.
+    static func interrupted(isChromeVisible: Bool) -> some View {
+        let tiles = ElementCallPreviewFixtures.group.map { tile in
+            tile.displayName == "Dan" ? ElementCallPreviewFixtures.tile("Dan", hasVideo: true, mediaState: .reconnecting) : tile
+        }
+        var state = ElementCallPreviewFixtures.connected(tiles: tiles)
+        state.interruptions = [.ownServer(isMembershipLapsed: false), .othersMedia]
+        state.isSignallingReachable = false
+        let context = ElementCallScreenContext.preview(state: state)
+        context.stageChrome = .pinned(isVisible: isChromeVisible)
         return ElementCallView(context: context,
                                pictureInPictureSourceView: UIView(),
                                callProvider: ElementCallPreviewFixtures.noCall)
@@ -666,6 +851,10 @@ struct ElementCallView_Previews: PreviewProvider, TestablePreview {
             .previewDisplayName("Four people, chrome shown")
         chrome(isVisible: false, tiles: Array(ElementCallPreviewFixtures.group.prefix(4)))
             .previewDisplayName("Four people, chrome hidden")
+        interrupted(isChromeVisible: true)
+            .previewDisplayName("Interrupted")
+        interrupted(isChromeVisible: false)
+            .previewDisplayName("Interrupted, chrome hidden")
     }
 }
 

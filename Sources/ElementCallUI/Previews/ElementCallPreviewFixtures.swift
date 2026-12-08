@@ -24,7 +24,8 @@ public enum ElementCallPreviewFixtures {
                             isHero: Bool = false,
                             isSpeaking: Bool = false,
                             handPosition: Int? = nil,
-                            stats: String? = nil) -> ElementCallTile {
+                            stats: String? = nil,
+                            mediaState: ElementCallTileMediaState = .live) -> ElementCallTile {
         let user = "@\(name.lowercased()):example.com"
         return ElementCallTile(id: MatrixRTCTileID(memberID: "\(user):DEVICE", kind: kind),
                                userID: user,
@@ -36,12 +37,15 @@ public enum ElementCallPreviewFixtures {
                                isSpeaking: isSpeaking,
                                handPosition: handPosition,
                                isHero: isHero,
-                               stats: stats)
+                               stats: stats,
+                               mediaState: mediaState,
+                               // As the screen names ours: "You", with our own initial.
+                               avatarName: isLocal ? name : nil)
     }
     
     /// A member's screen, which is a tile of its own beside their camera rather than a state of it.
     ///
-    /// Separate from ``tile(_:kind:isLocal:isMuted:hasVideo:isHero:isSpeaking:handPosition:stats:)``
+    /// Separate from ``tile(_:kind:isLocal:isMuted:hasVideo:isHero:isSpeaking:handPosition:stats:mediaState:)``
     /// so a fixture cannot build one and forget that it shares a member ID with that member's
     /// camera. That sharing is the whole of what changed, and nothing in the suite covered it.
     public static func share(_ name: String, isHero: Bool = true) -> ElementCallTile {
@@ -134,6 +138,50 @@ public enum ElementCallPreviewFixtures {
         state.callee = ElementCallMemberProfile(userID: bob.userID, displayName: "Bob", avatarURL: nil)
         state.isAudioCall = isAudioCall
         state.isCameraEnabled = !isAudioCall
+        return state
+    }
+    
+    /// A group call's lobby (045): our tile alone in the preview's frame, the label from the count
+    /// as the controller derives it. No call object exists, so a camera that is on draws our avatar
+    /// here as everywhere in the previews.
+    public static func lobby(isLoading: Bool = false,
+                             memberCount: Int = 2,
+                             isCallEndedNoticeShown: Bool = false,
+                             isCameraEnabled: Bool = true,
+                             isMicrophoneRefused: Bool = false,
+                             isCameraRefused: Bool = false) -> ElementCallScreenViewState {
+        var state = ElementCallScreenViewState(roomName: "Product | Lobby")
+        state.connection = .lobby
+        state.isOpenedOnLobby = true
+        state.isDeveloperModeEnabled = true
+        state.canSwitchCamera = true
+        let isCameraOn = isCameraEnabled && !isCameraRefused && !isLoading
+        state.isCameraEnabled = isCameraOn
+        state.tiles = [ElementCallTile(id: .ownCamera,
+                                       userID: alice.userID,
+                                       displayName: "You",
+                                       avatarURL: nil,
+                                       isLocal: true,
+                                       isMicrophoneMuted: isMicrophoneRefused,
+                                       hasVideo: isCameraOn,
+                                       isSpeaking: false,
+                                       handPosition: nil,
+                                       isHero: false,
+                                       stats: nil,
+                                       avatarName: "Alice")]
+        let label: ElementCallLobbyJoinLabel? = if isLoading {
+            nil
+        } else if isCallEndedNoticeShown {
+            .joinAnyway
+        } else {
+            memberCount > 0 ? .join : .start
+        }
+        state.lobby = ElementCallLobbyViewState(phase: isLoading ? .loading : .ready,
+                                                memberCount: isLoading ? nil : memberCount,
+                                                joinLabel: label,
+                                                isCallEndedNoticeShown: isCallEndedNoticeShown,
+                                                isMicrophoneRefused: isMicrophoneRefused,
+                                                isCameraRefused: isCameraRefused)
         return state
     }
     

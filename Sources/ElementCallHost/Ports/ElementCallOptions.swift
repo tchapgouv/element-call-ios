@@ -28,9 +28,6 @@ public nonisolated struct ElementCallOptions: Sendable {
     /// Whether a minimized call may open a Picture in Picture window. A host without the
     /// background mode entitlement should set this false, and calls minimize to the bar instead.
     public var isPictureInPictureEnabled: Bool
-    /// How membership is published. Pinned by the host because it has to match the other clients in
-    /// the room, and it cannot change once a session has joined.
-    public var membershipFormat: MatrixRTCMembershipFormat
     /// Whether the call screen offers its developer affordances, currently the per-tile stats
     /// overlay. That is raw RTP counters in 9pt monospace, so this belongs on whatever a host
     /// already uses to reveal developer surface, never on a feature flag ordinary users carry.
@@ -60,19 +57,26 @@ public nonisolated struct ElementCallOptions: Sendable {
     /// Join and leave sounds have no off switch, as on web; this is the only thing that quiets them.
     /// Any switch for other sound effects, such as reactions, is a separate option.
     public var participantCapForJoinLeaveSounds: Int
+    /// Whether our media may move to another member's media server once ours has been down for
+    /// ten seconds while the homeserver answers and a peer's server is up (034 R25). Off by
+    /// default, because it only works where that server accepts users from other homeservers, and
+    /// which deployments do is something only the host can know: the homeserver's transport list
+    /// cannot say, since the SDK drops every field of a LiveKit entry but its URL. Read when media
+    /// connects.
+    public var isSFUFallbackEnabled: Bool
     
     public init(isPictureInPictureEnabled: Bool = true,
-                membershipFormat: MatrixRTCMembershipFormat = .roomState,
                 isDeveloperModeEnabled: Bool = false,
                 isScreenSharingEnabled: Bool = false,
                 isAutomaticPictureInPictureForAudioCallsEnabled: Bool = false,
-                participantCapForJoinLeaveSounds: Int = MatrixRTCMediaSession.defaultParticipantCapForJoinLeaveSounds) {
+                participantCapForJoinLeaveSounds: Int = MatrixRTCMediaSession.defaultParticipantCapForJoinLeaveSounds,
+                isSFUFallbackEnabled: Bool = false) {
         self.isPictureInPictureEnabled = isPictureInPictureEnabled
-        self.membershipFormat = membershipFormat
         self.isDeveloperModeEnabled = isDeveloperModeEnabled
         self.isScreenSharingEnabled = isScreenSharingEnabled
         self.isAutomaticPictureInPictureForAudioCallsEnabled = isAutomaticPictureInPictureForAudioCallsEnabled
         self.participantCapForJoinLeaveSounds = participantCapForJoinLeaveSounds
+        self.isSFUFallbackEnabled = isSFUFallbackEnabled
     }
 }
 
@@ -116,43 +120,5 @@ public nonisolated extension ElementCallLoggingProtocol {
     /// so a host formatting a line with a position gets our source rather than its own bridge.
     func log(_ level: ElementCallLogLevel, _ message: String, file: String = #fileID, line: Int = #line) {
         log(ElementCallLogRecord(level: level, message: message, file: file, line: line))
-    }
-}
-
-/// Text the call screen shows. English defaults, because a host without translations should still
-/// get something readable rather than a key.
-public nonisolated struct ElementCallStrings: Sendable {
-    public var you: String
-    public var error: String
-    public var stop: String
-    public var back: String
-    /// The audio output menu's rows for the built-in outputs and wired headphones. Other hardware
-    /// is named by its port, which is the name the user gave their headset or car.
-    public var speaker: String
-    public var phone: String
-    public var headphones: String
-    /// Beneath the room's name while a direct call rings the other person.
-    public var calling: String
-    /// What a screen reader says for the ringing avatar, given the callee's name.
-    public var callingPerson: @Sendable (String) -> String
-    
-    public init(you: String = "You",
-                error: String = "Error",
-                stop: String = "Stop",
-                back: String = "Back",
-                speaker: String = "Speaker",
-                phone: String = "Phone",
-                headphones: String = "Headphones",
-                calling: String = "Calling\u{2026}",
-                callingPerson: @escaping @Sendable (String) -> String = { "Calling \($0)" }) {
-        self.you = you
-        self.error = error
-        self.stop = stop
-        self.back = back
-        self.speaker = speaker
-        self.phone = phone
-        self.headphones = headphones
-        self.calling = calling
-        self.callingPerson = callingPerson
     }
 }

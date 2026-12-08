@@ -35,7 +35,18 @@ public nonisolated struct ElementCallPreviewVideo: Sendable {
     }
 }
 
+/// Where our own tile takes its frames: the attempt's camera, which runs before there is a media
+/// session to ask (045 R49). Read when the tile appears.
+public nonisolated struct ElementCallOwnVideo: Sendable {
+    public let fanOut: @MainActor @Sendable () -> LocalVideoFanOut?
+    
+    public init(fanOut: @escaping @MainActor @Sendable () -> LocalVideoFanOut?) {
+        self.fanOut = fanOut
+    }
+}
+
 public extension EnvironmentValues {
+    @Entry var elementCallOwnVideo: ElementCallOwnVideo?
     @Entry var elementCallPreviewVideo: ElementCallPreviewVideo?
     /// Whether the floating controls use liquid glass where the system has it. On by default and
     /// in every shipping build; the snapshot harness turns it off, because an offscreen render of
@@ -46,6 +57,10 @@ public extension EnvironmentValues {
     /// harness turns it off, because a single frame of ripples is the first one still under the
     /// speaking ring, and the still waves at least show the speaking state.
     @Entry var elementCallSoundWavesRipple = true
+    /// Whether a tile's media spinner turns. On in every shipping build; the snapshot harness turns
+    /// it off, because a still taken while it turns catches it at whatever angle the render reached,
+    /// which on a slow runner is not the angle the reference was recorded at.
+    @Entry var elementCallSpinnerTurns = true
     /// How long after the user stops scrolling the chrome a scroll hid comes back (017 R20). The
     /// default in every shipping build; the example harness lengthens it for its UI tests, which
     /// check the chrome is away after a scroll and on a slow CI runner did not get to look within

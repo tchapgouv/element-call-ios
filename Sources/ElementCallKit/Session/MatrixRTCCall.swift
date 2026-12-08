@@ -20,6 +20,9 @@ public final class MatrixRTCCall {
     public let slotID: String
     /// Minted by the core at join time; what every event, roster entry and key report is keyed by.
     public let localMemberID: String
+    /// Voice or video, as the join settled it: the intent we started the call with, else the one the
+    /// members already in it agree on. Start the camera for ``MatrixRTCCallIntent/video`` only.
+    public let intent: MatrixRTCCallIntent
     
     /// Who is in the call, from the core's membership projection, ourselves included.
     public private(set) var members: [MatrixRTCMembership] = []
@@ -59,6 +62,7 @@ public final class MatrixRTCCall {
         roomID = rtcCall.roomId()
         slotID = rtcCall.slotId()
         localMemberID = rtcCall.memberId()
+        intent = MatrixRTCCallIntent(rtcCall.callIntent())
         status = MatrixRTCCallStatus(rtcCall.status())
         (statusUpdates, statusContinuation) = AsyncStream.makeStream(bufferingPolicy: .unbounded)
         playSounds(for: status)
@@ -94,9 +98,18 @@ public final class MatrixRTCCall {
         statusContinuation.finish()
     }
     
-    /// Attaches media. The core takes the transport from the join and the account from the backend,
-    /// so there is nothing to pass.
-    public func connectMedia() async throws -> MatrixRTCMediaSession {
+    /// Attaches media. The core takes the transport from the join and the account from the backend.
+    /// Returns once the engine is up, without waiting for our own media server, which the core
+    /// connects as it would reconnect a lost one (034 C10). `isSFUFallbackEnabled`: see
+    /// `ElementCallOptions.isSFUFallbackEnabled`. `allowsLiveKitGetToken` takes the LiveKit token
+    /// from our homeserver's `get_token` when our transport offers it, and from `/sfu/get` otherwise
+    /// (spec 049, temporary in the core).
+    ///
+    /// `camera` is the attempt's: a lobby's preview, running already, carries on into the call
+    /// rather than being restarted (045 R49). Without one the session makes its own, stopped.
+    public func connectMedia(isSFUFallbackEnabled: Bool = false,
+                             allowsLiveKitGetToken: Bool = false,
+                             camera: MatrixRTCLocalCamera? = nil) async throws -> MatrixRTCMediaSession {
         if let mediaSession {
             return mediaSession
         }
@@ -105,13 +118,14 @@ public final class MatrixRTCCall {
         }
         let ffiSession: MediaSession
         do {
-            ffiSession = try await connectMediaSession(call: rtcCall, config: MediaSessionConfig())
+            ffiSession = try await connectMediaSession(call: rtcCall, config: MediaSessionConfig(sfuFallback: isSFUFallbackEnabled,
+                                                                                                 allowLivekitGetToken: allowsLiveKitGetToken))
         } catch {
             MatrixRTCLog.warning("Failed to connect media for \(roomID)/\(slotID): \(error)")
             throw MatrixRTCError.media("\(error)")
         }
         
-        let mediaSession = MatrixRTCMediaSession(localMemberID: localMemberID, mediaSession: ffiSession, audio: audio)
+        let mediaSession = MatrixRTCMediaSession(localMemberID: localMemberID, mediaSession: ffiSession, audio: audio, camera: camera)
         self.mediaSession = mediaSession
         await mediaSession.start()
         MatrixRTCLog.info("Media connected for \(roomID)/\(slotID) as \(localMemberID)")
@@ -145,6 +159,17 @@ public final class MatrixRTCCall {
     /// graph, which must not happen synchronously on this thread.
     public func startAudio() {
         audio.start()
+    }
+    
+    /// How loud the call's sound effects play, 0 to 1 of the call's own level; half until set
+    /// (037 R22). Applies to sounds already playing too.
+    public func setSoundEffectsVolume(_ volume: Float) {
+        audio.setEffectsGain(volume)
+    }
+    
+    /// One short effect at the current volume, so the user hears what they chose (037 R24).
+    public func playSoundEffectsVolumeSample() {
+        audio.play(.join)
     }
     
     /// CallKit's `didDeactivate`.
@@ -200,6 +225,36 @@ public final class MatrixRTCCall {
             MatrixRTCLog.warning("Failed to lower hand in \(roomID)/\(slotID): \(error)")
             throw MatrixRTCError.ffi("\(error)")
         }
+    }
+    
+    // MARK: - Reactions
+    
+    /// Returns once the reaction has landed. Throws inside the core's send cooldown, since peers
+    /// would drop a second reaction while the first still shows (009 R12), and when it has not landed
+    /// within five seconds, rather than delivering it late. Ours comes back as an event like
+    /// everyone else's, which is what shows it.
+    public func sendReaction(_ kind: MatrixRTCReactionKind) async throws {
+        do {
+            _ = try await rtcCall.sendReaction(emoji: kind.emoji, name: kind.name)
+            MatrixRTCLog.info("Reaction \(kind.name) sent in \(roomID)/\(slotID)")
+        } catch {
+            MatrixRTCLog.info("Reaction \(kind.name) not sent in \(roomID)/\(slotID): \(error)")
+            throw MatrixRTCError.ffi("\(error)")
+        }
+    }
+    
+    /// The end the core has reached, or nil while the call goes on: ``status`` once it has caught up,
+    /// and before that the core's own status, read now. The core's end can be waiting in the status
+    /// subscription, or in ``statusUpdates`` for a reader that has not run yet, while something
+    /// else already acts on the call; this is how that something sees it (044 C8).
+    package var reachedEnd: MatrixRTCEndReason? {
+        if case .ended(let reason) = status {
+            return reason
+        }
+        if case .ended(let reason) = MatrixRTCCallStatus(rtcCall.status()) {
+            return reason
+        }
+        return nil
     }
     
     private func updateStatus(_ status: MatrixRTCCallStatus) {

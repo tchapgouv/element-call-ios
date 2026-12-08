@@ -6,6 +6,7 @@
 //
 
 // `@testable` for `MatrixRTCCall`'s internal initialiser and the controller's seams.
+import Combine
 @testable import ElementCallHost
 @testable import ElementCallKit
 import Foundation
@@ -18,18 +19,30 @@ import Testing
 @Suite("Call status")
 @MainActor
 struct CallStatusTests {
-    private let starting = ElementCallData(isAudioCall: false, isStartingCall: true)
+    private let starting = ElementCallData(intent: .video, isStartingCall: true, skipsLobby: true)
     
     @Test
     func onlyStartingADirectCallRings() {
-        let startingAudio = ElementCallData(isAudioCall: true, isStartingCall: true)
-        let joining = ElementCallData(isAudioCall: false, isStartingCall: false)
-        
-        #expect(ElementCallController.kind(for: starting, isDirect: true) == .direct(ring: .video))
-        #expect(ElementCallController.kind(for: startingAudio, isDirect: true) == .direct(ring: .audio))
-        #expect(ElementCallController.kind(for: joining, isDirect: true) == .direct(ring: nil))
-        #expect(ElementCallController.kind(for: starting, isDirect: false) == .group(notify: .video))
-        #expect(ElementCallController.kind(for: joining, isDirect: false) == .group(notify: nil))
+        func kind(starting: Bool, _ intent: MatrixRTCCallIntent, direct: Bool) -> MatrixRTCCallKind {
+            ElementCallController.kind(isStartingCall: starting, lobbyLabel: nil, intent: intent, isDirect: direct)
+        }
+        #expect(kind(starting: true, .video, direct: true) == .direct(ring: .video))
+        #expect(kind(starting: true, .audio, direct: true) == .direct(ring: .audio))
+        #expect(kind(starting: false, .video, direct: true) == .direct(ring: nil))
+        #expect(kind(starting: true, .video, direct: false) == .group(notify: .video))
+        #expect(kind(starting: false, .video, direct: false) == .group(notify: nil))
+    }
+    
+    /// From a lobby, the label the user tapped decides, never the host's `isStartingCall`, which was
+    /// fixed before the lobby showed who is in the call (045 R21, R57, C9).
+    @Test
+    func aLobbyNotifiesFromTheLabelTapped() {
+        func kind(starting: Bool, _ label: ElementCallLobbyJoinLabel) -> MatrixRTCCallKind {
+            ElementCallController.kind(isStartingCall: starting, lobbyLabel: label, intent: .audio, isDirect: false)
+        }
+        #expect(kind(starting: false, .start) == .group(notify: .audio))
+        #expect(kind(starting: true, .join) == .group(notify: nil))
+        #expect(kind(starting: true, .joinAnyway) == .group(notify: nil))
     }
     
     @Test
@@ -44,7 +57,7 @@ struct CallStatusTests {
         #expect(connected == .connected(since: Date(timeIntervalSince1970: 2), isDegraded: false))
         #expect(!connected.isDegraded)
         
-        #expect(MatrixRTCCallStatus(.ended(reason: .connectionClosed(message: "gone"))) == .ended(.connectionClosed(message: "gone")))
+        #expect(MatrixRTCCallStatus(.ended(reason: .connectionClosed(reason: .neverConnected, message: "gone"))) == .ended(.connectionClosed(reason: .neverConnected, message: "gone")))
     }
     
     /// Our media is up while the callee's phone still rings, and none of that is connected: the
@@ -122,6 +135,37 @@ struct CallStatusTests {
         try await waitUntil { fixture.system.requests.last == .end(roomID: roomID, reason: .local) }
     }
     
+    /// Each hang-up used to start a teardown of its own, so the host heard `.ended`, and the system
+    /// the call's end, once per tap.
+    @Test("Hanging up twice ends the call once")
+    func hangingUpTwiceEndsTheCallOnce() async throws {
+        let fixture = start(status: .calling(callee: callee, ring: .sending, media: .connecting))
+        let recorder = Recorder(fixture.controller)
+        
+        fixture.controller.hangUp()
+        fixture.controller.hangUp()
+        try await waitUntil { fixture.system.requests.last == .end(roomID: roomID, reason: .local) }
+        try await Task.sleep(for: .milliseconds(50))
+        
+        #expect(recorder.endedCount == 1)
+        #expect(fixture.system.requests.filter(\.isEnd).count == 1)
+    }
+    
+    /// The core's end landing while our hang-up leaves joins it rather than ending the call again.
+    @Test("The core ending the call during a hang-up ends it once")
+    func theCoreEndingDuringAHangUpEndsItOnce() async throws {
+        let fixture = start(status: .calling(callee: callee, ring: .sending, media: .connecting))
+        let recorder = Recorder(fixture.controller)
+        
+        fixture.controller.hangUp()
+        fixture.rtcCall.statusSubscription.push(.ended(reason: .othersLeft))
+        try await waitUntil { fixture.system.requests.contains(where: \.isEnd) }
+        try await Task.sleep(for: .milliseconds(50))
+        
+        #expect(recorder.endedCount == 1)
+        #expect(fixture.system.requests.filter(\.isEnd).count == 1)
+    }
+    
     /// The system hears only a hang-up as ours; the other side's ends and the call's own failures
     /// are reported as what they were (030 R32).
     @Test
@@ -133,17 +177,94 @@ struct CallStatusTests {
         #expect(ElementCallController.systemReason(for: .slotClosed) == .remoteEnded)
         #expect(ElementCallController.systemReason(for: .unanswered) == .unanswered)
         #expect(ElementCallController.systemReason(for: .ringNotSent) == .failed)
-        #expect(ElementCallController.systemReason(for: .connectionClosed(message: "gone")) == .failed)
+        #expect(ElementCallController.systemReason(for: .connectionClosed(reason: .budget, message: "gone")) == .failed)
     }
     
     /// A failure we showed is ended by our own leave, and is still a failure to the system.
     @Test
     func aFailedCallIsReportedFailed() async throws {
         let fixture = start(status: .connecting)
-        fixture.controller.setPreviewState(callData: starting, room: ElementCallFakeRoom(), connection: .failed("Media failed"), rtcCall: fixture.call)
+        fixture.controller.setPreviewState(callData: starting, room: ElementCallFakeRoom(), connection: .failed(.other("Media failed")), rtcCall: fixture.call)
         
         fixture.controller.hangUp()
         try await waitUntil { fixture.system.requests.last == .end(roomID: roomID, reason: .failed) }
+    }
+    
+    /// A lost connection is a failure the screen explains before it goes (034 R27): the host hears
+    /// `.ended` only once the user closes it, and the core, which has left already, is not asked to
+    /// leave again.
+    @Test
+    func aLostConnectionStaysOnScreenUntilClosed() async throws {
+        let fixture = start(status: .connected(sinceMs: 1000, degraded: false))
+        let recorder = Recorder(fixture.controller)
+        
+        fixture.rtcCall.statusSubscription.push(.ended(reason: .connectionClosed(reason: .budget, message: "budget spent")))
+        try await waitUntil { fixture.controller.connection == .failed(.connectionLost(.budget)) }
+        try await waitUntil { fixture.system.requests.last == .end(roomID: roomID, reason: .failed) }
+        #expect(!recorder.sawEnded)
+        #expect(fixture.rtcCall.leaveCount == 0)
+        
+        fixture.controller.hangUp()
+        #expect(recorder.sawEnded)
+        #expect(fixture.rtcCall.leaveCount == 0)
+        #expect(fixture.controller.connection == .failed(.connectionLost(.budget)))
+    }
+    
+    /// The reason is on the call screen, so a minimized call that fails comes back to show it.
+    @Test
+    func aMinimizedCallThatFailsIsRestored() async throws {
+        let fixture = start(status: .connected(sinceMs: 1000, degraded: false))
+        let recorder = Recorder(fixture.controller)
+        fixture.controller.setMaximized(false)
+        
+        fixture.rtcCall.statusSubscription.push(.ended(reason: .connectionClosed(reason: .refused, message: "403")))
+        try await waitUntil { fixture.controller.isMaximized }
+        #expect(fixture.controller.connection == .failed(.connectionLost(.refused)))
+        #expect(recorder.sawRestoreRequested)
+    }
+    
+    /// In MSC, a homeserver without `get_token` loses the media connection right after the join.
+    /// That may be the format, so the screen says so and offers Room state (043 R18, R18a).
+    @Test
+    func anMSCCallWithoutTheTokenEndpointSaysTheFormatMayBeTheCause() async throws {
+        let fixture = start(status: .connected(sinceMs: 1000, degraded: false), format: .msc)
+        
+        fixture.rtcCall.statusSubscription.push(.ended(reason: .connectionClosed(reason: .tokenEndpointUnsupported, message: "404")))
+        try await waitUntil {
+            if case .failed(.mscJoinFailed) = fixture.controller.connection {
+                true
+            } else {
+                false
+            }
+        }
+        // The screen's words and its Use Room state follow from the failure (CallSettingsTests).
+        guard case .failed(let failure) = fixture.controller.connection else { return }
+        #expect(failure.text == L10n.failureJoinMembershipFormat)
+    }
+    
+    /// A Room state call whose transport names only an SFU `url` asks the same endpoint. There the
+    /// format is not the cause, and the loss keeps its own words.
+    @Test
+    func aRoomStateCallWithoutTheTokenEndpointKeepsItsOwnWords() async throws {
+        let fixture = start(status: .connected(sinceMs: 1000, degraded: false), format: .roomState)
+        
+        fixture.rtcCall.statusSubscription.push(.ended(reason: .connectionClosed(reason: .tokenEndpointUnsupported, message: "404")))
+        try await waitUntil { fixture.controller.connection == .failed(.connectionLost(.tokenEndpointUnsupported)) }
+    }
+    
+    /// In MSC, every other loss after the join is the media server's, not the format's (043 R18).
+    @Test(arguments: [MatrixRTCConnectionLossReason.budget, .refused, .neverConnected])
+    func otherLossesInMSCKeepTheirOwnWords(loss: MatrixRTCConnectionLossReason) {
+        #expect(ElementCallController.failure(forLoss: loss, message: "gone", format: .msc) == .connectionLost(loss))
+    }
+    
+    /// Each cause has its own words, so both platforms can say the same thing for it (034 R27).
+    @Test
+    func everyFailureIsWordedOnItsOwn() {
+        let texts = [ElementCallFailure.connectionLost(.budget), .connectionLost(.refused), .connectionLost(.neverConnected), .joinTimedOut, .joinRefused]
+            .map(\.text)
+        #expect(Set(texts).count == texts.count)
+        #expect(ElementCallFailure.other("Media failed").text == "Media failed")
     }
     
     @Test
@@ -162,28 +283,65 @@ struct CallStatusTests {
     private let roomID = "!room:example.org"
     private let callee = "@bob:example.org"
     
+    /// Collected through a reference so the closure has somewhere to write that outlives the call.
+    private final class Recorder {
+        var actions: [ElementCallControllerAction] = []
+        var cancellable: AnyCancellable?
+        
+        init(_ controller: ElementCallController) {
+            cancellable = controller.actions.sink { [self] action in actions.append(action) }
+        }
+        
+        var sawEnded: Bool {
+            endedCount > 0
+        }
+        
+        var endedCount: Int {
+            actions.count {
+                if case .ended = $0 {
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        
+        var sawRestoreRequested: Bool {
+            actions.contains {
+                if case .restoreRequested = $0 {
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+    
     private struct Fixture {
         let controller: ElementCallController
         let system: ElementCallFakeSystem
-        let rtcCall: FakeRtcCall
+        let rtcCall: FakeRTCCall
         let call: MatrixRTCCall
     }
     
     /// One second of silence for each end sound, so a test knows exactly how long one lasts.
     private static let endSoundLength = Duration.seconds(1)
     
-    private func start(status: FfiCallStatus, clock: any Clock<Duration> = ContinuousClock()) -> Fixture {
+    private func start(status: FfiCallStatus,
+                       clock: any Clock<Duration> = ContinuousClock(),
+                       format: MatrixRTCMembershipFormat? = nil) -> Fixture {
         let system = ElementCallFakeSystem()
-        let controller = ElementCallController(rtcClient: MatrixRTCClient(transport: ElementCallFakeTransport()),
+        let controller = ElementCallController(backend: ElementCallFakeMatrixBackend(),
                                                system: system,
                                                options: ElementCallOptions(),
                                                style: .stock,
-                                               logger: nil)
-        let rtcCall = FakeRtcCall(status: status)
+                                               logger: nil,
+                                               permissions: ElementCallFakeMediaPermissions())
+        let rtcCall = FakeRTCCall(status: status)
         let silence = [Float](repeating: 0, count: 48000)
         let audio = CallAudio(soundEffects: CallSoundEffectRenderer(join: [], leave: [], raiseHand: [], declined: silence, timeout: silence))
         let call = MatrixRTCCall(rtcCall: rtcCall, audio: audio, clock: clock)
-        controller.setPreviewState(callData: starting, room: ElementCallFakeRoom(), connection: .joining, rtcCall: call)
+        controller.setPreviewState(callData: starting, room: ElementCallFakeRoom(), connection: .joining, rtcCall: call, joiningFormat: format)
         call.start()
         controller.follow(call, roomID: roomID)
         return Fixture(controller: controller, system: system, rtcCall: rtcCall, call: call)
@@ -194,5 +352,15 @@ struct CallStatusTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         try #require(condition())
+    }
+}
+
+private extension ElementCallFakeSystem.Request {
+    var isEnd: Bool {
+        if case .end = self {
+            true
+        } else {
+            false
+        }
     }
 }
